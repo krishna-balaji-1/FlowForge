@@ -1200,10 +1200,15 @@ class PotentialFlowApp:
         self._anim_job = None
         self._anim_bodies = []
         self._last_dir = None
+        self._undo, self._redo = [], []      # (label, snapshot of the element list)
+        self._drag_snap = None
 
         self._build_ui()
         self._ready = True
         self.load_preset("Rankine half-body  (uniform + source)")
+        self._undo.clear()                   # Ctrl+Z must not undo the start-up preset
+        self._redo.clear()
+        self._update_undo_menu()
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
@@ -1214,9 +1219,16 @@ class PotentialFlowApp:
         fm.add_separator()
         fm.add_command(label="Quit", command=self.root.destroy)
         menubar.add_cascade(label="File", menu=fm)
+        self._edit_menu = em = tk.Menu(menubar, tearoff=0)
+        em.add_command(label="Undo", accelerator="Ctrl+Z", command=self.undo)
+        em.add_command(label="Redo", accelerator="Ctrl+Y", command=self.redo)
+        menubar.add_cascade(label="Edit", menu=em)
         self.root.config(menu=menubar)
         self.root.bind("<Control-s>", lambda e: self.save_scenario())
         self.root.bind("<Control-o>", lambda e: self.load_scenario())
+        self.root.bind("<Control-z>", lambda e: self.undo())
+        self.root.bind("<Control-y>", lambda e: self.redo())
+        self.root.bind("<Control-Z>", lambda e: self.redo())          # Ctrl+Shift+Z
 
         main = ttk.Frame(self.root)
         main.pack(fill="both", expand=True)
@@ -1480,9 +1492,12 @@ class PotentialFlowApp:
             return
         if at is not None:
             e.x, e.y = at
+        self._push_undo("add element")
         self.elements.append(e)
         self.refresh_tree(select=len(self.elements) - 1)
         self.redraw()
+        if at is not None:
+            self.status.set(f"Added {KIND_NAMES[e.kind]} at ({e.x:g}, {e.y:g}).  Ctrl+Z to undo.")
 
     def apply_selected(self):
         if self.sel is None:
@@ -1491,6 +1506,8 @@ class PotentialFlowApp:
         e = self.read_form()
         if e is None:
             return
+        if e != self.elements[self.sel]:
+            self._push_undo("edit element")
         self.elements[self.sel] = e
         self.refresh_tree(select=self.sel)
         self.redraw()
@@ -1506,11 +1523,14 @@ class PotentialFlowApp:
     def delete_selected(self):
         if self.sel is None:
             return
+        self._push_undo("delete element")
         del self.elements[self.sel]
         self.refresh_tree(select=None)
         self.redraw()
 
     def clear_all(self):
+        if self.elements:
+            self._push_undo("clear all")
         self.elements.clear()
         self.refresh_tree(select=None)
         self.redraw()
@@ -1561,6 +1581,7 @@ class PotentialFlowApp:
         L, desc, els = PRESETS[name]
         self.v_preset.set(name)
         self.lbl_preset.config(text=desc)
+        self._push_undo("load preset")
         self.elements = [Element(e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in els]
         self.v_L.set(L)
         self.L_ref = float(L)
@@ -1638,6 +1659,7 @@ class PotentialFlowApp:
         idx = self.pick(ev)
         if idx is not None:
             self.drag_idx = idx
+            self._drag_snap = self._copy_elements()
             self.refresh_tree(select=idx)
             self.write_form(self.elements[idx])
             self.redraw(fast=True)
@@ -1670,6 +1692,9 @@ class PotentialFlowApp:
             return
         i = self.drag_idx
         self.drag_idx = None
+        if self._drag_snap is not None and self._drag_snap != self.elements:
+            self._push_undo("move element", self._drag_snap)
+        self._drag_snap = None
         self.refresh_tree(select=i)
         self.redraw()
 
@@ -1931,6 +1956,44 @@ class PotentialFlowApp:
             ax.plot([e.x, e.x + far * math.cos(a)], [e.y, e.y + far * math.sin(a)],
                     color="0.15", lw=3.2, solid_capstyle="butt", zorder=5)
 
+    # --------------------------------------------------------- undo / redo
+    def _copy_elements(self):
+        return [Element(e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in self.elements]
+
+    def _push_undo(self, label, snap=None):
+        """Remember the element list as it is BEFORE a change (or the given snapshot)."""
+        self._undo.append((label, snap if snap is not None else self._copy_elements()))
+        del self._undo[:-200]
+        self._redo.clear()
+        self._update_undo_menu()
+
+    def _update_undo_menu(self):
+        self._edit_menu.entryconfig(0, state="normal" if self._undo else "disabled")
+        self._edit_menu.entryconfig(1, state="normal" if self._redo else "disabled")
+
+    def _step_history(self, src, dst, verb, hint):
+        if self.drag_idx is not None:                    # not while a marker is being dragged
+            return
+        cur = self._copy_elements()
+        while src:
+            label, snap = src.pop()
+            if snap != cur:                              # skip entries that would change nothing
+                dst.append((label, cur))
+                self.elements = snap
+                self.refresh_tree(select=None)
+                self.redraw()
+                self._update_undo_menu()
+                self.status.set(f"{verb}: {label}.  {hint}")
+                return
+        self._update_undo_menu()
+        self.status.set("Nothing to undo." if verb == "Undid" else "Nothing to redo.")
+
+    def undo(self):
+        self._step_history(self._undo, self._redo, "Undid", "Ctrl+Y to redo.")
+
+    def redo(self):
+        self._step_history(self._redo, self._undo, "Redid", "Ctrl+Z to undo.")
+
     # --------------------------------------------------------- animation
     def anim_playing(self):
         return self.v_anim.get() != "Off" and self.v_play.get()
@@ -2118,6 +2181,7 @@ class PotentialFlowApp:
 
     def apply_scenario(self, sc, name=""):
         d, a = sc["display"], sc["animation"]
+        self._push_undo("load scenario")
         self.elements = sc["elements"]
         for key, var in (("streamlines", self.v_psi), ("potential_lines", self.v_phi),
                          ("dividing_streamline", self.v_div), ("shade_bodies", self.v_shade),
