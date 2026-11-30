@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+
 """
 Potential Flow Lab
 ==================
@@ -20,8 +21,14 @@ shows the surface pressure coefficient Cp(x/c) with the exact curve overlaid for
 the cylinder, the circulation, lift (Kutta-Joukowski AND pressure integration)
 and drag (d'Alembert's paradox: zero).
 
+Animation (Animate tab): tracer particles and dye streaklines carried by the flow.  Right-click
+on the plot to release dye from that point.
+
+Scenarios: 'Save scenario...' / 'Load scenario...' (Ctrl+S / Ctrl+O) store the elements, display
+settings, view and animation settings in a human-readable JSON file.
+
 Requirements : Python 3.8+, numpy, matplotlib   (tkinter ships with Python)
-Run          : python potential_flow_lab.py
+Run          : python potential_flow_lab.py [scenario.json]
 
 Mouse
     click empty space ........ place a new element (if "click to place" is on)
@@ -29,7 +36,10 @@ Mouse
     toolbar (below the plot) . zoom / pan (lines are recomputed for the new view)
 """
 
+import json
 import math
+import os
+import sys
 import time
 import tkinter as tk
 from dataclasses import dataclass
@@ -42,6 +52,8 @@ import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
+from matplotlib.collections import LineCollection
+from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
 from matplotlib.path import Path
 
@@ -703,8 +715,382 @@ HELP_TEXT = (
     "• Display tab → 'Body analysis…': for a closed body (e.g. uniform + doublet, or uniform + source "
     "+ sink) it plots Cp against x/c, with the exact curve for a cylinder, and gives circulation, lift "
     "(Kutta–Joukowski and pressure integration) and drag (d'Alembert: zero). The body must lie "
-    "completely inside the view."
+    "completely inside the view.\n\n"
+    "ANIMATION\n"
+    "• Animate tab: tracer particles (small dots with a fading tail) and/or dye. Every point moves "
+    "with the local velocity, so it covers more distance per frame where the flow is faster and "
+    "lingers near stagnation points. Particles are removed at sinks, inside bodies and at the "
+    "edge of the view, and respawn somewhere else.\n"
+    "• Dye is released continuously from a rake of points on the upstream side and from any point you "
+    "right-click on the plot. In a steady flow a dye filament (streakline) lies exactly on a streamline.\n\n"
+    "SCENARIOS\n"
+    "• 'Save scenario…' / 'Load scenario…' (Ctrl+S / Ctrl+O) write and read a JSON file with the "
+    "elements, display settings, view and animation settings. You can also start the program with "
+    "the file name as argument:  python potential_flow_lab.py my_flow.json"
 )
+
+
+# --------------------------------------------------------------------------
+#  Animation: tracer particles and dye streaklines
+# --------------------------------------------------------------------------
+ANIM_MODES = ("Off", "Tracer particles", "Dye streaklines", "Particles + dye")
+DYE_COLOURS = ("#e6194b", "#f58231", "#c9a400", "#3cb44b", "#0aa6a6", "#4363d8", "#911eb4", "#d81b8c")
+
+
+class FlowAnimator:
+    """Tracer particles and dye streaklines carried by a steady flow (no Tk, no matplotlib).
+
+    Every frame each point makes one RK2 (mid-point) step  dx = V dt  with a fixed dt, so the
+    distance covered per frame is proportional to the local speed, as for real tracers.
+    Dye is released at fixed injection points once per frame; a dye filament is the line through
+    the successive positions of the fluid released there (a streakline).  In a steady flow
+    streaklines, pathlines and streamlines coincide, so the dye doubles as a check of the plot.
+    """
+    DYE_LEN = 240          # points per dye filament (= frames of history)
+    TAIL_CHUNKS = 5        # tails / dye are drawn as a few fading pieces (much faster than per-segment colours)
+    DYE_CHUNKS = 5
+
+    def __init__(self, seed=1):
+        self.rng = np.random.default_rng(seed)
+        self.els, self.bodies = [], []
+        self.box, self.span = (-5.0, 5.0, -5.0, 5.0), 10.0
+        self.speed, self.n, self.trail = 1.0, 400, 6
+        self.rake_on, self.rake_n = True, 9
+        self.manual = []                     # dye points added by right-click
+        self.show_particles, self.show_dye = False, False
+        self.dt0, self.maxstep, self.rs = 0.06, 0.3, 0.12
+        self._sing, self._sig = [], None
+        self.pos = np.empty((0, 2))
+        self.age = self.life = np.zeros(0, dtype=int)
+        self.hist = np.empty((1, 0, 2))
+        self.inj = np.empty((0, 2))
+        self.dye = np.empty((0, self.DYE_LEN, 2))
+
+    # ----------------------------------------------------------- flow set-up
+    def set_flow(self, els, box, bodies, reset=True):
+        """Give the animator the current flow.  reset=False (used while dragging) only swaps the flow."""
+        box = tuple(float(b) for b in box)
+        self.els, self.bodies, self.box = list(els), list(bodies), box
+        self.span = max(box[1] - box[0], box[3] - box[2])
+        self.rs = 0.012 * self.span
+        self.maxstep = 0.03 * self.span
+        self._sing = [(e.x, e.y) for e in self.els if e.has_position]
+        if not self.els:
+            return
+        self._calibrate()
+        if not reset:
+            return
+        sig = (tuple((e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in self.els), box)
+        if sig != self._sig:
+            box_changed = self._sig is None or sig[1] != self._sig[1]
+            self._sig = sig
+            if box_changed:
+                self.reset_particles()
+            self.reset_dye()
+
+    def _calibrate(self):
+        """Pick dt so that a typical particle moves ~0.6 % of the view per frame at speed 1x."""
+        P = self._random_valid(300)
+        u, v = self.vel(P[:, 0], P[:, 1])
+        sp = np.hypot(u, v)
+        sp = sp[np.isfinite(sp)]
+        ref = float(np.median(sp)) if sp.size else 1.0
+        self.dt0 = 0.006 * self.span / (ref if ref > 1e-9 else 1.0)
+
+    def vel(self, x, y):
+        with np.errstate(all="ignore"):
+            _, _, u, v = evaluate(self.els, x, y)
+        return u, v
+
+    def valid(self, x, y):
+        """True where a point may live: finite, in the view, outside singularities, bodies and walls."""
+        ok = np.isfinite(x) & np.isfinite(y)
+        x0, x1, y0, y1 = self.box
+        ok &= (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1)
+        xs, ys = np.where(ok, x, 0.0), np.where(ok, y, 0.0)
+        for ex, ey in self._sing:
+            ok &= np.hypot(xs - ex, ys - ey) > self.rs
+        if any(e.kind == "corner" for e in self.els):
+            ok &= ~wedge_mask(self.els, xs, ys, 0.0)
+        if self.bodies:
+            pts = np.column_stack([xs, ys])
+            for p in self.bodies:
+                ok &= ~p.contains_points(pts)
+        return ok
+
+    def _random_valid(self, m):
+        x0, x1, y0, y1 = self.box
+        out = np.empty((0, 2))
+        for _ in range(12):
+            need = m - len(out)
+            if need <= 0:
+                break
+            cand = np.column_stack([self.rng.uniform(x0, x1, 2 * need + 8),
+                                    self.rng.uniform(y0, y1, 2 * need + 8)])
+            out = np.vstack([out, cand[self.valid(cand[:, 0], cand[:, 1])]])
+        if len(out) < m:                     # (almost) no valid area: park the rest, they respawn later
+            out = np.vstack([out, np.full((m - len(out), 2), np.nan)])
+        return out[:m]
+
+    # ----------------------------------------------------------- state
+    def reset_particles(self):
+        self.pos = self._random_valid(self.n) if self.els else np.full((self.n, 2), np.nan)
+        self.age = self.rng.integers(0, 300, self.n)
+        self.life = self.rng.integers(180, 320, self.n)
+        self.hist = np.repeat(self.pos[None], self.trail + 1, axis=0)
+
+    def resize_trail(self):
+        self.hist = np.repeat(self.pos[None], self.trail + 1, axis=0)
+
+    def _injectors(self):
+        pts = []
+        if self.rake_on and self.rake_n > 0:
+            x0, x1, y0, y1 = self.box
+            half = 0.5 * min(x1 - x0, y1 - y0)
+            ux = sum(e.strength * math.cos(math.radians(e.angle)) for e in self.els if e.kind == "uniform")
+            uy = sum(e.strength * math.sin(math.radians(e.angle)) for e in self.els if e.kind == "uniform")
+            U = math.hypot(ux, uy)
+            d = np.array([ux, uy]) / U if U > 1e-9 else np.array([1.0, 0.0])
+            nrm = np.array([-d[1], d[0]])
+            c = np.array([0.5 * (x0 + x1), 0.5 * (y0 + y1)]) - 0.9 * half * d     # upstream side
+            ts = np.linspace(-0.8, 0.8, self.rake_n) if self.rake_n > 1 else np.array([0.0])
+            pts += [c + t * half * nrm for t in ts]
+        pts += [np.array(p, float) for p in self.manual]
+        return np.array(pts, float).reshape(-1, 2)
+
+    def reset_dye(self):
+        self.inj = self._injectors()
+        self.dye = np.full((len(self.inj), self.DYE_LEN, 2), np.nan)
+
+    def add_injector(self, x, y):
+        if len(self.manual) >= 60:
+            self.manual.pop(0)
+            self.reset_dye()
+        self.manual.append((float(x), float(y)))
+        self.inj = np.vstack([self.inj, [[float(x), float(y)]]])
+        self.dye = np.concatenate([self.dye, np.full((1, self.DYE_LEN, 2), np.nan)])
+
+    # ----------------------------------------------------------- time stepping
+    def _advance(self, x, y):
+        dt = self.dt0 * self.speed
+        u1, v1 = self.vel(x, y)
+        with np.errstate(all="ignore"):
+            sp = np.hypot(u1, v1)
+            h = dt * np.minimum(1.0, self.maxstep / np.maximum(sp * dt, 1e-300))   # cap the step length
+        u2, v2 = self.vel(x + 0.5 * h * u1, y + 0.5 * h * v1)
+        with np.errstate(all="ignore"):
+            return x + h * u2, y + h * v2
+
+    def step(self):
+        if not self.els:
+            return
+        if self.show_particles and self.n:
+            nx, ny = self._advance(self.pos[:, 0], self.pos[:, 1])
+            self.age += 1
+            dead = ~self.valid(nx, ny) | (self.age > self.life)
+            k = int(dead.sum())
+            if k:
+                new = self._random_valid(k)
+                nx[dead], ny[dead] = new[:, 0], new[:, 1]
+                self.age[dead] = 0
+                self.life[dead] = self.rng.integers(180, 320, k)
+            self.pos = np.column_stack([nx, ny])
+            self.hist[1:] = self.hist[:-1]
+            self.hist[0] = self.pos
+            if k:
+                self.hist[:, dead] = self.pos[dead]
+        if self.show_dye and len(self.inj):
+            D = self.dye
+            flat = D.reshape(-1, 2)                               # a view of D
+            ok = np.isfinite(flat[:, 0])
+            if ok.any():
+                nx, ny = self._advance(flat[ok, 0], flat[ok, 1])
+                bad = ~self.valid(nx, ny)
+                nx[bad] = ny[bad] = np.nan
+                flat[ok, 0], flat[ok, 1] = nx, ny
+            D[:, 1:] = D[:, :-1]
+            fresh = self.inj.copy()
+            fresh[~self.valid(fresh[:, 0], fresh[:, 1])] = np.nan
+            D[:, 0] = fresh
+
+    # ----------------------------------------------------------- what to draw
+    def trail_chunks(self):
+        """Tracer tails as [(x, y, alpha)] -- one NaN-separated polyline set per age band, fading with age."""
+        h = self.hist
+        K = h.shape[0] - 1
+        if K < 1 or h.shape[1] == 0:
+            return []
+        c = min(self.TAIL_CHUNKS, K)
+        edges = np.linspace(0, K, c + 1).round().astype(int)
+        out = []
+        for j in range(c):
+            lo, hi = edges[j], edges[j + 1]
+            if hi <= lo:
+                continue
+            seg = h[lo:hi + 1]                                    # rows lo..hi, shape (rows, N, 2)
+            x = np.full((seg.shape[1], seg.shape[0] + 1), np.nan)
+            y = np.full_like(x, np.nan)
+            x[:, :-1], y[:, :-1] = seg[:, :, 0].T, seg[:, :, 1].T
+            out.append((x.ravel(), y.ravel(), 0.8 * (1.0 - j / c) ** 1.3))
+        return out
+
+    def dye_polylines(self):
+        """Dye filaments as (list of (n, 2) polylines, RGBA array): each filament is cut into age bands
+        that fade towards the old (downstream) end."""
+        D = self.dye
+        I, M = D.shape[0], D.shape[1]
+        if I == 0:
+            return [], np.empty((0, 4))
+        c = self.DYE_CHUNKS
+        edges = np.linspace(0, M - 1, c + 1).round().astype(int)
+        polys, cols = [], []
+        for i in range(I):
+            rgb = to_rgba(DYE_COLOURS[i % len(DYE_COLOURS)])[:3]
+            for j in range(c):
+                P = D[i, edges[j]:edges[j + 1] + 1]
+                if np.isfinite(P[:, 0]).sum() < 2:
+                    continue
+                polys.append(P)
+                cols.append((*rgb, 0.05 + 0.95 * (1.0 - j / c) ** 0.9))
+        return polys, np.array(cols, float).reshape(-1, 4)
+
+
+# --------------------------------------------------------------------------
+#  Scenario files (JSON)
+# --------------------------------------------------------------------------
+SCENARIO_FORMAT = "potential-flow-lab"
+SCENARIO_VERSION = 1
+BG_CHOICES = ("None", "Speed |V|", "Pressure coefficient Cp")
+MAX_ELEMENTS = 500
+
+
+class ScenarioError(ValueError):
+    """The scenario file is not valid."""
+
+
+def _num(v, what, lo=-1e6, hi=1e6):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ScenarioError(f"{what} must be a number (found {v!r})")
+    v = float(v)
+    if not math.isfinite(v) or not lo <= v <= hi:
+        raise ScenarioError(f"{what} must be a finite number between {lo:g} and {hi:g} (found {v!r})")
+    return v
+
+
+def _flag(d, key, where):
+    if key not in d:
+        return None
+    if not isinstance(d[key], bool):
+        raise ScenarioError(f"{where}: '{key}' must be true or false")
+    return d[key]
+
+
+def _section(data, key):
+    sec = data.get(key)
+    if sec is None:
+        return {}
+    if not isinstance(sec, dict):
+        raise ScenarioError(f"'{key}' must be an object")
+    return sec
+
+
+def parse_scenario(data):
+    """Validate a decoded JSON scenario and return clean values.
+
+    Returns dict(elements=[Element], display={...}, view=None|((x0,x1),(y0,y1)), animation={...});
+    settings that are not in the file are simply absent, so loading keeps the current value.
+    Raises ScenarioError with a readable message for anything wrong.
+    """
+    if not isinstance(data, dict) or data.get("format") != SCENARIO_FORMAT:
+        raise ScenarioError("this is not a Potential Flow Lab scenario file")
+    ver = data.get("version", 1)
+    if isinstance(ver, bool) or not isinstance(ver, int) or not 1 <= ver <= SCENARIO_VERSION:
+        raise ScenarioError(f"unsupported scenario version {ver!r} (this program reads version "
+                            f"{SCENARIO_VERSION})")
+    raw = data.get("elements")
+    if not isinstance(raw, list):
+        raise ScenarioError("'elements' must be a list")
+    if len(raw) > MAX_ELEMENTS:
+        raise ScenarioError(f"too many elements ({len(raw)}; the limit is {MAX_ELEMENTS})")
+    els = []
+    for i, d in enumerate(raw, 1):
+        w = f"element {i}"
+        if not isinstance(d, dict):
+            raise ScenarioError(f"{w} must be an object")
+        kind = d.get("kind")
+        if kind not in KIND_NAMES:
+            raise ScenarioError(f"{w}: unknown kind {kind!r} (use one of: {', '.join(KIND_NAMES)})")
+        e = Element(kind, _num(d.get("strength", DEFAULT_STRENGTH[kind]), f"{w}: strength"),
+                    _num(d.get("x", 0.0), f"{w}: x"), _num(d.get("y", 0.0), f"{w}: y"),
+                    _num(d.get("angle", 0.0), f"{w}: angle"))
+        if kind == "corner":
+            e.n = _num(d.get("n", 2.0), f"{w}: n", 0.5, 10.0)
+        els.append(e)
+
+    disp, out_d = _section(data, "display"), {}
+    for key in ("streamlines", "potential_lines", "dividing_streamline", "shade_bodies", "arrows",
+                "equal_spacing"):
+        f = _flag(disp, key, "display")
+        if f is not None:
+            out_d[key] = f
+    if "background" in disp:
+        if disp["background"] not in BG_CHOICES:
+            raise ScenarioError(f"display: 'background' must be one of {', '.join(BG_CHOICES)}")
+        out_d["background"] = disp["background"]
+    for key in ("n_streamlines", "n_potential_lines"):
+        if key in disp:
+            out_d[key] = int(round(_num(disp[key], f"display: {key}", 5, 80)))
+    if "view_half_width" in disp:
+        out_d["view_half_width"] = _num(disp["view_half_width"], "display: view_half_width", 1, 30)
+    view = None
+    if disp.get("view") is not None:
+        v = disp["view"]
+        if not (isinstance(v, list) and len(v) == 2 and all(isinstance(r, list) and len(r) == 2 for r in v)):
+            raise ScenarioError("display: 'view' must look like [[x_min, x_max], [y_min, y_max]]")
+        (x0, x1), (y0, y1) = ([_num(a, "display: view", -1e5, 1e5) for a in r] for r in v)
+        if not (x1 > x0 and y1 > y0):
+            raise ScenarioError("display: 'view' needs x_min < x_max and y_min < y_max")
+        view = ((x0, x1), (y0, y1))
+
+    an, out_a = _section(data, "animation"), {}
+    if "mode" in an:
+        if an["mode"] not in ANIM_MODES:
+            raise ScenarioError(f"animation: 'mode' must be one of {', '.join(ANIM_MODES)}")
+        out_a["mode"] = an["mode"]
+    if "speed" in an:
+        out_a["speed"] = _num(an["speed"], "animation: speed", 0.25, 4)
+    for key, lo, hi in (("n_particles", 50, 1500), ("trail", 0, 25), ("rake_n", 1, 25)):
+        if key in an:
+            out_a[key] = int(round(_num(an[key], f"animation: {key}", lo, hi)))
+    f = _flag(an, "rake", "animation")
+    if f is not None:
+        out_a["rake"] = f
+    if "dye_points" in an:
+        pts = an["dye_points"]
+        if not isinstance(pts, list) or len(pts) > 60 or not all(isinstance(p, list) and len(p) == 2 for p in pts):
+            raise ScenarioError("animation: 'dye_points' must be a list of up to 60 [x, y] pairs")
+        out_a["dye_points"] = [(_num(p[0], "animation: dye point x"), _num(p[1], "animation: dye point y"))
+                               for p in pts]
+    return dict(elements=els, display=out_d, view=view, animation=out_a)
+
+
+def scenario_dict(elements, display, animation, title=""):
+    """Plain-dict form of a scenario, ready for json.dump."""
+    els = []
+    for e in elements:
+        d = {"kind": e.kind, "strength": e.strength}
+        if e.has_position:
+            d["x"], d["y"] = e.x, e.y
+        if e.kind in ANGLE_LABEL:
+            d["angle"] = e.angle
+        if e.kind == "corner":
+            d["n"] = e.n
+        els.append(d)
+    out = {"format": SCENARIO_FORMAT, "version": SCENARIO_VERSION}
+    if title:
+        out["title"] = title
+    out.update({"elements": els, "display": display, "animation": animation})
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -807,6 +1193,13 @@ class PotentialFlowApp:
         self._ready = False
         self._last_drag_draw = 0.0
         self.body_win = None
+        self.anim = FlowAnimator()
+        self._bg = None                      # blit background (captured after every full draw)
+        self._art_dots = self._art_dye = None
+        self._art_trail = []                 # list of Line2D (fading tail pieces)
+        self._anim_job = None
+        self._anim_bodies = []
+        self._last_dir = None
 
         self._build_ui()
         self._ready = True
@@ -814,6 +1207,17 @@ class PotentialFlowApp:
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
+        menubar = tk.Menu(self.root)
+        fm = tk.Menu(menubar, tearoff=0)
+        fm.add_command(label="Save scenario…", accelerator="Ctrl+S", command=self.save_scenario)
+        fm.add_command(label="Load scenario…", accelerator="Ctrl+O", command=self.load_scenario)
+        fm.add_separator()
+        fm.add_command(label="Quit", command=self.root.destroy)
+        menubar.add_cascade(label="File", menu=fm)
+        self.root.config(menu=menubar)
+        self.root.bind("<Control-s>", lambda e: self.save_scenario())
+        self.root.bind("<Control-o>", lambda e: self.load_scenario())
+
         main = ttk.Frame(self.root)
         main.pack(fill="both", expand=True)
         left = ttk.Frame(main, padding=(8, 8, 4, 8))
@@ -831,6 +1235,11 @@ class PotentialFlowApp:
         ttk.Button(pf, text="?", width=3, command=self.show_help).grid(row=0, column=1, padx=(4, 0))
         self.lbl_preset = ttk.Label(pf, text="", wraplength=340, justify="left", foreground="#444")
         self.lbl_preset.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        sl = ttk.Frame(pf)
+        sl.grid(row=2, column=0, columnspan=2, sticky="we", pady=(6, 0))
+        ttk.Button(sl, text="Save scenario…", command=self.save_scenario).pack(side="left", expand=True, fill="x")
+        ttk.Button(sl, text="Load scenario…", command=self.load_scenario).pack(side="left", expand=True,
+                                                                              fill="x", padx=(3, 0))
         pf.columnconfigure(0, weight=1)
 
         nb = ttk.Notebook(left)
@@ -941,6 +1350,46 @@ class PotentialFlowApp:
         ttk.Button(tab_dp, text="Body analysis…  (Cp, circulation, lift, drag)",
                    command=self.open_body_window).pack(fill="x")
 
+        # ---- animate tab
+        tab_an = ttk.Frame(nb, padding=6)
+        nb.add(tab_an, text="Animate")
+        self.v_anim = tk.StringVar(value="Off")
+        self.v_play = tk.BooleanVar(value=True)
+        self.v_aspeed = tk.DoubleVar(value=1.0)
+        self.v_apart = tk.IntVar(value=400)
+        self.v_atrail = tk.IntVar(value=6)
+        self.v_rake = tk.BooleanVar(value=True)
+        self.v_rake_n = tk.IntVar(value=9)
+
+        ttk.Label(tab_an, text="Show").pack(anchor="w")
+        for mode in ANIM_MODES:
+            ttk.Radiobutton(tab_an, text=mode, value=mode, variable=self.v_anim,
+                            command=self.on_anim_mode).pack(anchor="w", pady=1)
+        prow = ttk.Frame(tab_an)
+        prow.pack(fill="x", pady=(6, 0))
+        self.btn_play = ttk.Button(prow, text="Pause", command=self.toggle_play)
+        self.btn_play.pack(side="left", expand=True, fill="x")
+        ttk.Button(prow, text="Restart", command=self.anim_restart).pack(side="left", expand=True, fill="x",
+                                                                         padx=(3, 0))
+        ttk.Separator(tab_an).pack(fill="x", pady=6)
+
+        def ascale(text, var, lo, hi, res=1):
+            ttk.Label(tab_an, text=text).pack(anchor="w")
+            tk.Scale(tab_an, from_=lo, to=hi, resolution=res, orient="horizontal", variable=var,
+                     command=lambda s: self.anim_params_changed()).pack(fill="x")
+
+        ascale("Speed  (× real-time scale)", self.v_aspeed, 0.25, 4.0, 0.05)
+        ascale("Number of tracer particles", self.v_apart, 50, 1500, 10)
+        ascale("Tail length (frames, 0 = dots only)", self.v_atrail, 0, 25)
+        ttk.Separator(tab_an).pack(fill="x", pady=6)
+        ttk.Checkbutton(tab_an, text="Dye rake on the upstream side", variable=self.v_rake,
+                        command=self.anim_params_changed).pack(anchor="w")
+        ascale("Dye points in the rake", self.v_rake_n, 1, 25)
+        ttk.Button(tab_an, text="Clear dye points added by right-click",
+                   command=self.anim_clear_dye_points).pack(fill="x", pady=(2, 0))
+        ttk.Label(tab_an, text="Right-click on the plot to release dye from that point.",
+                  foreground="#444", wraplength=330, justify="left").pack(anchor="w", pady=(6, 0))
+
         # ---- plot
         self.fig = Figure(figsize=(8, 7), dpi=100, constrained_layout=True)
         self.ax = self.fig.add_subplot(111)
@@ -958,6 +1407,7 @@ class PotentialFlowApp:
         self.canvas.mpl_connect("motion_notify_event", self.on_motion)
         self.canvas.mpl_connect("button_release_event", self.on_release)
         self.canvas.mpl_connect("draw_event", self.on_draw)
+        self.canvas.mpl_connect("draw_event", self._anim_on_draw)
 
         self.update_form_state()
 
@@ -1180,6 +1630,9 @@ class PotentialFlowApp:
         return best
 
     def on_press(self, ev):
+        if ev.button == 3 and ev.inaxes is self.ax and ev.xdata is not None and not self.toolbar_active():
+            self.anim_add_dye_point(ev.xdata, ev.ydata)
+            return
         if ev.inaxes is not self.ax or ev.button != 1 or self.toolbar_active() or ev.xdata is None:
             return
         idx = self.pick(ev)
@@ -1282,6 +1735,9 @@ class PotentialFlowApp:
                 pass
             self.cbar = None
         ax.clear()
+        self._bg = None                                  # the old blit background is void now
+        self._art_dots = self._art_dye = None
+        self._art_trail = []
         (xl0, xl1), (yl0, yl1) = self.view
         els = self.elements
         ax.set_aspect("equal", adjustable="box")
@@ -1308,7 +1764,8 @@ class PotentialFlowApp:
         # ---- stagnation points, dividing streamlines, closed bodies
         stags, paths, bodies, all_bodies = [], [], [], []
         vel = None
-        if self.v_div.get() or self.v_shade.get() or (self.body_win is not None and not fast):
+        if (self.v_div.get() or self.v_shade.get() or (self.body_win is not None and not fast)
+                or (self.v_anim.get() != "Off" and not fast)):
             vel = make_scalar_velocity(els)
             box = (xl0, xl1, yl0, yl1)
             singulars = [(e.x, e.y) for e in els if e.has_position]
@@ -1453,6 +1910,9 @@ class PotentialFlowApp:
         ax.set_xlim(xl0, xl1)
         ax.set_ylim(yl0, yl1)
         self._update_body_window(els, vel, all_bodies, fast)
+        if not fast:
+            self._anim_bodies = [Path(p[:: max(1, len(p) // 400)]) for p in all_bodies]
+        self._anim_hook(els, (xl0, xl1, yl0, yl1), fast)
 
     @staticmethod
     def _draw_wedge(ax, e, span):
@@ -1470,6 +1930,225 @@ class PotentialFlowApp:
         for a in walls:
             ax.plot([e.x, e.x + far * math.cos(a)], [e.y, e.y + far * math.sin(a)],
                     color="0.15", lw=3.2, solid_capstyle="butt", zorder=5)
+
+    # --------------------------------------------------------- animation
+    def anim_playing(self):
+        return self.v_anim.get() != "Off" and self.v_play.get()
+
+    def _anim_hook(self, els, box, fast):
+        """Called at the end of every redraw: hand the flow to the animator and make the artists."""
+        if self.v_anim.get() == "Off":
+            return
+        self.anim.set_flow(els, box, self._anim_bodies, reset=not fast)
+        ax = self.ax
+        self._art_dye = LineCollection([], linewidths=2.3, zorder=6.1, animated=True)
+        ax.add_collection(self._art_dye, autolim=False)
+        self._art_trail = [ax.plot([], [], "-", color="#111111", lw=1.25 - 0.15 * j, zorder=6.2, animated=True)[0]
+                           for j in range(FlowAnimator.TAIL_CHUNKS)]
+        (self._art_dots,) = ax.plot([], [], ".", ms=3.6, color="#111111", zorder=6.3, animated=True)
+        self._update_anim_artists()
+        self._anim_sync()
+
+    def _update_anim_artists(self):
+        if self._art_dots is None:
+            return
+        an = self.anim
+        self._art_dots.set_visible(an.show_particles)
+        self._art_dye.set_visible(an.show_dye)
+        chunks = an.trail_chunks() if (an.show_particles and an.trail > 0) else []
+        for i, line in enumerate(self._art_trail):
+            if i < len(chunks):
+                x, y, alpha = chunks[i]
+                line.set_data(x, y)
+                line.set_alpha(alpha)
+                line.set_visible(True)
+            else:
+                line.set_visible(False)
+        if an.show_particles:
+            self._art_dots.set_data(an.pos[:, 0], an.pos[:, 1])
+        if an.show_dye:
+            polys, cols = an.dye_polylines()
+            self._art_dye.set_segments(polys)
+            if len(polys):
+                self._art_dye.set_color(cols)
+
+    def _draw_animated(self):
+        for a in (self._art_dye, *self._art_trail, self._art_dots):
+            if a is not None:
+                self.ax.draw_artist(a)
+
+    def _anim_on_draw(self, _evt):
+        """After every full draw: keep a clean copy of the figure (without the moving artists) for blitting."""
+        if self._art_dots is None:
+            return
+        self._bg = self.canvas.copy_from_bbox(self.fig.bbox)
+        self._draw_animated()
+
+    def _anim_sync(self):
+        """Start or stop the frame timer according to mode / play state."""
+        if self.anim_playing() and self._anim_job is None:
+            self._anim_job = self.root.after(33, self._anim_tick)
+
+    def _anim_tick(self):
+        self._anim_job = None
+        if not self.anim_playing():
+            return
+        t0 = time.time()
+        try:
+            if self._bg is not None and self._art_dots is not None and not self._busy:
+                self.anim.step()
+                self._update_anim_artists()
+                self.canvas.restore_region(self._bg)
+                self._draw_animated()
+                self.canvas.blit(self.fig.bbox)
+            delay = max(5, 33 - int((time.time() - t0) * 1000))
+            self._anim_job = self.root.after(delay, self._anim_tick)
+        except tk.TclError:                  # window closed
+            return
+        except Exception:                    # never let a bad frame kill the GUI: fall back to a full draw
+            self._bg = None
+            self._anim_job = self.root.after(100, self._anim_tick)
+
+    def _anim_from_vars(self):
+        """Copy all animation widgets into the animator and restart it."""
+        an, mode = self.anim, self.v_anim.get()
+        an.show_particles = mode in ("Tracer particles", "Particles + dye")
+        an.show_dye = mode in ("Dye streaklines", "Particles + dye")
+        an.speed = float(self.v_aspeed.get())
+        an.n, an.trail = int(self.v_apart.get()), int(self.v_atrail.get())
+        an.rake_on, an.rake_n = bool(self.v_rake.get()), int(self.v_rake_n.get())
+        an.reset_particles()
+        an.reset_dye()
+
+    def on_anim_mode(self):
+        self._anim_from_vars()
+        self.redraw()
+
+    def anim_params_changed(self):
+        an = self.anim
+        an.speed = float(self.v_aspeed.get())
+        n, t = int(self.v_apart.get()), int(self.v_atrail.get())
+        rn, ro = int(self.v_rake_n.get()), bool(self.v_rake.get())
+        if n != an.n:
+            an.n = n
+            an.reset_particles()
+        if t != an.trail:
+            an.trail = t
+            an.resize_trail()
+        if (rn, ro) != (an.rake_n, an.rake_on):
+            an.rake_n, an.rake_on = rn, ro
+            an.reset_dye()
+
+    def toggle_play(self):
+        self.v_play.set(not self.v_play.get())
+        self.btn_play.config(text="Pause" if self.v_play.get() else "Play")
+        self._anim_sync()
+
+    def anim_restart(self):
+        self._anim_from_vars()
+        self._anim_sync()
+
+    def anim_add_dye_point(self, x, y):
+        if not self.elements:
+            return
+        mode = self.v_anim.get()
+        if mode in ("Off", "Tracer particles"):          # right-click switches dye on
+            self.v_anim.set("Dye streaklines" if mode == "Off" else "Particles + dye")
+            self._anim_from_vars()
+            self.anim.add_injector(x, y)
+            self.redraw()
+            self.status.set(f"Dye released at ({x:.2f}, {y:.2f}).  Right-click for more.")
+            return
+        self.anim.add_injector(x, y)
+        self.status.set(f"Dye released at ({x:.2f}, {y:.2f}).  Right-click for more.")
+
+    def anim_clear_dye_points(self):
+        self.anim.manual = []
+        self.anim.reset_dye()
+
+    # --------------------------------------------------------- scenarios (JSON)
+    def scenario_data(self):
+        display = {
+            "streamlines": bool(self.v_psi.get()), "potential_lines": bool(self.v_phi.get()),
+            "dividing_streamline": bool(self.v_div.get()), "shade_bodies": bool(self.v_shade.get()),
+            "arrows": bool(self.v_arrows.get()), "equal_spacing": bool(self.v_sq.get()),
+            "background": self.v_bg.get(), "n_streamlines": int(self.v_npsi.get()),
+            "n_potential_lines": int(self.v_nphi.get()), "view_half_width": float(self.v_L.get()),
+            "view": [[float(a) for a in self.view[0]], [float(a) for a in self.view[1]]],
+        }
+        animation = {
+            "mode": self.v_anim.get(), "speed": float(self.v_aspeed.get()),
+            "n_particles": int(self.v_apart.get()), "trail": int(self.v_atrail.get()),
+            "rake": bool(self.v_rake.get()), "rake_n": int(self.v_rake_n.get()),
+            "dye_points": [[float(x), float(y)] for x, y in self.anim.manual],
+        }
+        return scenario_dict(self.elements, display, animation, title=self.v_preset.get())
+
+    def save_scenario(self):
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Save scenario", defaultextension=".json", initialdir=self._last_dir,
+            initialfile="scenario.json", filetypes=[("Potential Flow Lab scenario", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.scenario_data(), fh, indent=2, ensure_ascii=False)
+                fh.write("\n")
+        except OSError as exc:
+            messagebox.showerror("Could not save scenario", f"{path}\n\n{exc}")
+            return
+        self._last_dir = os.path.dirname(path)
+        self.status.set(f"Scenario saved to {path}")
+
+    def load_scenario(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(
+                parent=self.root, title="Load scenario", initialdir=self._last_dir,
+                filetypes=[("Potential Flow Lab scenario", "*.json"), ("All files", "*.*")])
+            if not path:
+                return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                sc = parse_scenario(json.load(fh))
+        except (OSError, ValueError) as exc:             # ValueError covers bad JSON and ScenarioError
+            messagebox.showerror("Could not load scenario", f"{path}\n\n{exc}")
+            return
+        self._last_dir = os.path.dirname(path)
+        self.apply_scenario(sc, os.path.basename(path))
+
+    def apply_scenario(self, sc, name=""):
+        d, a = sc["display"], sc["animation"]
+        self.elements = sc["elements"]
+        for key, var in (("streamlines", self.v_psi), ("potential_lines", self.v_phi),
+                         ("dividing_streamline", self.v_div), ("shade_bodies", self.v_shade),
+                         ("arrows", self.v_arrows), ("equal_spacing", self.v_sq),
+                         ("background", self.v_bg), ("n_streamlines", self.v_npsi),
+                         ("n_potential_lines", self.v_nphi)):
+            if key in d:
+                var.set(d[key])
+        view = sc["view"]
+        L = d.get("view_half_width")
+        if view is None:
+            L = L if L is not None else float(self.v_L.get())
+            view = ((-L, L), (-L, L))
+        elif L is None:
+            L = 0.5 * max(view[0][1] - view[0][0], view[1][1] - view[1][0])
+        self.v_L.set(min(30.0, max(1.0, L)))
+        self.L_ref = float(L)
+        self.view = view
+        for key, var in (("mode", self.v_anim), ("speed", self.v_aspeed), ("n_particles", self.v_apart),
+                         ("trail", self.v_atrail), ("rake", self.v_rake), ("rake_n", self.v_rake_n)):
+            if key in a:
+                var.set(a[key])
+        if "dye_points" in a:
+            self.anim.manual = list(a["dye_points"])
+        self._anim_from_vars()
+        self.v_preset.set("")
+        self.lbl_preset.config(text=f"Loaded scenario: {name}" if name else "Loaded scenario")
+        self.toolbar.update()
+        self.refresh_tree(select=None)
+        self.redraw()
+        self.status.set(f"Loaded {len(self.elements)} element(s) from {name}" if name else "Scenario loaded")
 
     # --------------------------------------------------------- body analysis
     def open_body_window(self):
@@ -1508,7 +2187,9 @@ def main():
         ttk.Style().theme_use("clam" if "clam" in ttk.Style().theme_names() else ttk.Style().theme_use())
     except tk.TclError:
         pass
-    PotentialFlowApp(root)
+    app = PotentialFlowApp(root)
+    if len(sys.argv) > 1:
+        app.load_scenario(sys.argv[1])
     root.mainloop()
 
 
