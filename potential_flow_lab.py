@@ -325,6 +325,35 @@ def level_range(arr, n):
     return lo, hi, (hi - lo) / max(n, 1)
 
 
+def common_unit(values):
+    """Largest u such that every value is a whole multiple of u (None if there is no useful one)."""
+    vals = [abs(v) for v in values if abs(v) > 1e-12]
+    if not vals:
+        return None
+    g = vals[0]
+    for v in vals[1:]:
+        a, b = max(g, v), min(g, v)
+        for _ in range(64):
+            if b <= 1e-9 * a:
+                break
+            a, b = b, math.fmod(a, b)
+        g = a
+    return g if g >= 0.02 * max(vals) else None
+
+
+def snap_step(raw, unit):
+    """Contour step close to `raw` that divides `unit` exactly (unit / k); a 'nice' step otherwise."""
+    if unit and raw and np.isfinite(raw) and raw > 0:
+        k = int(round(unit / raw))
+        if k >= 1:
+            return unit / k
+    return nice_step(raw)
+
+
+def is_whole(x):
+    return abs(x - round(x)) < 1e-9 * max(1.0, abs(x))
+
+
 def make_levels(lo, hi, step):
     k0 = math.ceil(lo / step)
     k1 = math.floor(hi / step)
@@ -661,7 +690,10 @@ HELP_TEXT = (
     "• Red dashed lines: potential lines (φ = const), always ⟂ to streamlines.\n"
     "• Thick black line: dividing streamlines through the stagnation points (white dots). "
     "Closed ones are shaded as a solid body.\n"
-    "• Background: speed or pressure coefficient Cp = 1 − V²/U∞² (Bernoulli).\n\n"
+    "• Background: speed or pressure coefficient Cp = 1 − V²/U∞² (Bernoulli).\n"
+    "• Line spacing: when all source strengths (and all vortex circulations) are whole multiples of a "
+    "common unit, the spacing is chosen so that every streamtube carries exactly m/k of the flow and "
+    "the lines join up across the branch cut (e.g. in the spiral).\n\n"
     "MOUSE\n"
     "• Click empty space: place an element.   • Drag a marker: move it.\n"
     "• Select a row in the table, edit the values and press Enter (or use the spin arrows).\n"
@@ -1215,12 +1247,30 @@ class PotentialFlowApp:
         fm = np.ma.masked_where(base | cut_mask(els, Xr, Yr, hr, "phi") | ~np.isfinite(phi), phi)
         rp = level_range(pm, self.v_npsi.get())
         rf = level_range(fm, self.v_nphi.get())
-        sp = nice_step(rp[2]) if rp else None
-        sf = nice_step(rf[2]) if rf else None
-        if self.v_sq.get() and sp and sf:
-            sp = sf = min(sp, sf)
-        lp = make_levels(rp[0], rp[1], sp) if rp and sp else np.array([])
-        lf = make_levels(rf[0], rf[1], sf) if rf and sf else np.array([])
+        # psi of a source and phi of a vortex are multi-valued: they jump by m (resp. Gamma) across
+        # the branch cut.  If the contour step divides those jumps exactly, a line that meets the
+        # cut continues on the other side at another contour level, so the lines join up
+        # (this is what makes a spiral look continuous).
+        jp = [e.signed for e in els if e.kind in ("source", "sink")]
+        jf = [e.strength for e in els if e.kind == "vortex"]
+        up, uf = common_unit(jp), common_unit(jf)
+        square = self.v_sq.get() and rp and rf
+        if square:
+            sp = sf = snap_step(min(rp[2], rf[2]), common_unit(jp + jf))
+        else:
+            sp = snap_step(rp[2], up) if rp else None
+            sf = snap_step(rf[2], uf) if rf else None
+        # widen the range by one jump so that every line has a partner on the other side of the cut
+        pad_p = up if (up and sp and is_whole(up / sp)) else 0.0
+        pad_f = uf if (uf and sf and is_whole(uf / sf)) else 0.0
+        lp = make_levels(rp[0] - pad_p, rp[1] + pad_p, sp) if rp and sp else np.array([])
+        lf = make_levels(rf[0] - pad_f, rf[1] + pad_f, sf) if rf and sf else np.array([])
+
+        def clash(vals):
+            return len([v for v in vals if abs(v) > 1e-12]) > 1 and common_unit(vals) is None
+        if clash(jp) or clash(jf) or (square and clash(jp + jf)):
+            self.status.set("Source / vortex strengths share no common unit – contour lines may "
+                            "break along the branch cut. Try strengths that are multiples of one another.")
         return lp, lf
 
     def _redraw(self, fast):
