@@ -12,6 +12,13 @@ Classic flows to try (see the "Presets" box):
     uniform + source + sink        -> Rankine oval
     uniform + doublet              -> flow around a circular cylinder
     uniform + doublet + vortex     -> cylinder with circulation (lift)
+    corner / power-law flow        -> psi = A r^n sin(n theta): flow in a corner
+                                      (n = 2 -> 90 deg), round an edge (n = 1/2)
+
+Body analysis (Display tab): for any closed body -- cylinder, Rankine oval, ... --
+shows the surface pressure coefficient Cp(x/c) with the exact curve overlaid for
+the cylinder, the circulation, lift (Kutta-Joukowski AND pressure integration)
+and drag (d'Alembert's paradox: zero).
 
 Requirements : Python 3.8+, numpy, matplotlib   (tkinter ships with Python)
 Run          : python potential_flow_lab.py
@@ -26,7 +33,8 @@ import math
 import time
 import tkinter as tk
 from dataclasses import dataclass
-from tkinter import messagebox, ttk
+from fractions import Fraction
+from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import matplotlib
@@ -48,6 +56,7 @@ KIND_NAMES = {
     "sink": "Line sink",
     "vortex": "Vortex",
     "doublet": "Doublet",
+    "corner": "Corner / power-law flow",
 }
 NAME_TO_KIND = {v: k for k, v in KIND_NAMES.items()}
 
@@ -57,13 +66,17 @@ STRENGTH_LABEL = {
     "sink": "Strength m (inflow, enter >0)",
     "vortex": "Circulation Γ (CCW = +)",
     "doublet": "Strength λ",
+    "corner": "Constant A  (ψ = A rⁿ sin nθ)",
 }
 ANGLE_LABEL = {
     "uniform": "Flow direction (° from +x)",
     "doublet": "Axis direction (° from +x)",
+    "corner": "First wall direction (° from +x)",
 }
-DEFAULT_STRENGTH = {"uniform": 1.0, "source": 5.0, "sink": 5.0, "vortex": 5.0, "doublet": 1.0}
-MARKER_COLOR = {"source": "#d62728", "sink": "#1f77b4", "vortex": "#2ca02c", "doublet": "#9467bd"}
+DEFAULT_STRENGTH = {"uniform": 1.0, "source": 5.0, "sink": 5.0, "vortex": 5.0, "doublet": 1.0,
+                    "corner": 1.0}
+MARKER_COLOR = {"source": "#d62728", "sink": "#1f77b4", "vortex": "#2ca02c", "doublet": "#9467bd",
+                "corner": "#ff7f0e"}
 
 
 @dataclass
@@ -73,6 +86,7 @@ class Element:
     x: float = 0.0
     y: float = 0.0
     angle: float = 0.0  # degrees
+    n: float = 2.0      # exponent (corner / power-law flow only); wedge angle = pi / n
 
     @property
     def signed(self):
@@ -94,6 +108,8 @@ def evaluate(elements, X, Y):
     source  : psi = m/2pi * theta,          phi = m/2pi * ln r
     vortex  : psi = -G/2pi * ln r,          phi = G/2pi * theta      (G>0 CCW)
     doublet : psi = -lam * y'/r^2,          phi = lam * x'/r^2       (x' along axis)
+    corner  : psi = A r^n sin(n th),        phi = A r^n cos(n th)    (th from the first wall;
+              w = A z^n, so u - i v = n A z^(n-1); the flow fills a wedge of angle pi/n)
     """
     X = np.asarray(X, dtype=float)
     Y = np.asarray(Y, dtype=float)
@@ -138,13 +154,34 @@ def evaluate(elements, X, Y):
                 vp = -2.0 * lam * xp * yp / (r2 * r2)
                 u += up * c - vp * s
                 v += up * s + vp * c
+            elif e.kind == "corner":
+                n, A = e.n, e.strength
+                W = math.pi / n
+                a0 = math.radians(e.angle)
+                c, s = math.cos(a0), math.sin(a0)
+                # polar angle in the wall frame, wrapped so that the branch cut lies
+                # on the far side of the wedge (outside the fluid region)
+                th = np.angle(np.exp(1j * (np.arctan2(dy, dx) - a0 - 0.5 * W))) + 0.5 * W
+                r = np.sqrt(r2)
+                psi += A * r ** n * np.sin(n * th)
+                phi += A * r ** n * np.cos(n * th)
+                k = n * A * r ** (n - 1.0)
+                up = k * np.cos((n - 1.0) * th)
+                vp = -k * np.sin((n - 1.0) * th)
+                u += up * c - vp * s
+                v += up * s + vp * c
     return psi, phi, u, v
+
+
+def _wrap(a):
+    """Wrap an angle to [-pi, pi)."""
+    return (a + math.pi) % TWO_PI - math.pi
 
 
 def make_scalar_velocity(elements):
     """Fast pure-python velocity function (x, y) -> (u, v) for streamline tracing."""
     ux = uy = 0.0
-    radial, swirl, dbl = [], [], []
+    radial, swirl, dbl, corner = [], [], [], []
     for e in elements:
         if e.kind == "uniform":
             a = math.radians(e.angle)
@@ -157,6 +194,8 @@ def make_scalar_velocity(elements):
         elif e.kind == "doublet":
             a = math.radians(e.angle)
             dbl.append((e.x, e.y, e.strength, math.cos(a), math.sin(a)))
+        elif e.kind == "corner":
+            corner.append((e.x, e.y, e.strength, e.n, math.radians(e.angle)))
 
     def vel(x, y):
         u, v = ux, uy
@@ -186,6 +225,21 @@ def make_scalar_velocity(elements):
             vp = -2.0 * lam * xp * yp / r4
             u += up * c - vp * s
             v += up * s + vp * c
+        for x0, y0, A, n, a in corner:
+            dx, dy = x - x0, y - y0
+            r2 = dx * dx + dy * dy
+            if r2 < 1e-18:
+                if n < 1.0:
+                    return 1e9, 1e9
+                continue
+            W = math.pi / n
+            th = _wrap(math.atan2(dy, dx) - a - 0.5 * W) + 0.5 * W
+            k = n * A * r2 ** (0.5 * (n - 1.0))
+            up = k * math.cos((n - 1.0) * th)
+            vp = -k * math.sin((n - 1.0) * th)
+            c, s = math.cos(a), math.sin(a)
+            u += up * c - vp * s
+            v += up * s + vp * c
         return u, v
 
     return vel
@@ -197,6 +251,29 @@ def singular_mask(elements, X, Y, radius):
     for e in elements:
         if e.has_position:
             m |= (X - e.x) ** 2 + (Y - e.y) ** 2 < radius ** 2
+    return m
+
+
+def wedge_mask(elements, X, Y, h):
+    """True where a corner / power-law element has solid wall (outside its wedge).
+
+    Points closer than ~0.75 grid cells to a wall stay unmasked so that contour
+    lines reach the wall.  For n = 1/2 the 'wedge' is the full plane minus a slit
+    (a thin plate): phi is two-valued across the slit, so a one-cell band is masked.
+    """
+    m = np.zeros(X.shape, dtype=bool)
+    for e in elements:
+        if e.kind != "corner":
+            continue
+        W = math.pi / e.n
+        dx, dy = X - e.x, Y - e.y
+        r = np.hypot(dx, dy)
+        thc = np.angle(np.exp(1j * (np.arctan2(dy, dx) - math.radians(e.angle) - 0.5 * W)))
+        if W >= TWO_PI - 1e-9:
+            m |= (math.pi - np.abs(thc)) * r < 0.9 * h
+            continue
+        over = np.abs(thc) - 0.5 * W                      # angle beyond a wall
+        m |= (over > 0) & (r * np.sin(np.clip(over, 0.0, 0.5 * math.pi)) > 0.75 * h)
     return m
 
 
@@ -416,10 +493,90 @@ def find_bodies(paths):
 
 
 # --------------------------------------------------------------------------
+#  Body analysis: surface pressure, circulation, lift and drag
+# --------------------------------------------------------------------------
+def poly_area(P):
+    return 0.5 * abs(np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]))
+
+
+def analyse_body(vel, poly, ux, uy):
+    """Surface Cp, circulation, lift and drag of one closed body outline.
+
+    vel      scalar velocity function (x, y) -> (u, v)
+    poly     (N, 2) closed outline of the body (its dividing streamline)
+    ux, uy   net free-stream velocity
+
+    Cp = 1 - (V/U)^2 is evaluated at the mid-point of every outline segment.
+    Force per unit span, divided by q = rho U^2 / 2:   F/q = - sum(Cp * n * dl)
+    (n = outward normal); Cd and Cl divide that by the chord c.
+    Circulation G = sum(V . dl), counter-clockwise positive; the Kutta-Joukowski
+    lift is L' = -rho U G, i.e. Cl = -2 G / (U c).
+    """
+    U = math.hypot(ux, uy)
+    if U < 1e-12:
+        return None
+    ex = np.array([ux, uy]) / U                 # along the free stream
+    ey = np.array([-ex[1], ex[0]])              # 90 deg counter-clockwise from it ("up")
+    P = np.asarray(poly, dtype=float)
+    P = P[np.concatenate([[True], np.hypot(*np.diff(P, axis=0).T) > 1e-9])]
+    if len(P) > 1 and np.hypot(*(P[0] - P[-1])) < 1e-9:
+        P = P[:-1]
+    if len(P) < 12:
+        return None
+    if np.sum(P[:, 0] * np.roll(P[:, 1], -1) - np.roll(P[:, 0], -1) * P[:, 1]) < 0:
+        P = P[::-1]                             # make the outline counter-clockwise
+    Q = np.roll(P, -1, axis=0)
+    seg = Q - P
+    dl = np.hypot(seg[:, 0], seg[:, 1])
+    mid = 0.5 * (P + Q)
+    t = seg / dl[:, None]
+    vm = np.array([vel(x, y) for x, y in mid])
+    cp = 1.0 - (np.hypot(vm[:, 0], vm[:, 1]) / U) ** 2
+    gamma = float(np.sum(vm[:, 0] * seg[:, 0] + vm[:, 1] * seg[:, 1]))
+    n_out = np.column_stack([t[:, 1], -t[:, 0]])
+    force = -np.sum((cp * dl)[:, None] * n_out, axis=0)
+    sx, sy = P @ ex, P @ ey
+    chord = float(sx.max() - sx.min())
+    if chord <= 0:
+        return None
+    return dict(U=U, chord=chord, gamma=gamma, cp=cp,
+                xhat=(mid @ ex - sx.min()) / chord,
+                upper=(mid @ ey) >= 0.5 * (sy.max() + sy.min()),
+                cd=float(force @ ex) / chord, cl=float(force @ ey) / chord,
+                cl_kj=-2.0 * gamma / (U * chord))
+
+
+def cylinder_theory(elements):
+    """(R, Gamma) when the field is exactly 'uniform + doublet (+ vortex)' with the doublet
+    axis along the stream and everything at one point -- the circular cylinder; else None."""
+    uni = [e for e in elements if e.kind == "uniform"]
+    dbl = [e for e in elements if e.kind == "doublet"]
+    vor = [e for e in elements if e.kind == "vortex"]
+    if len(uni) != 1 or len(dbl) != 1 or len(vor) > 1 or len(elements) != 2 + len(vor):
+        return None
+    u0, d0 = uni[0], dbl[0]
+    if u0.strength <= 0 or d0.strength <= 0:
+        return None
+    if abs(math.remainder(math.radians(d0.angle - u0.angle), TWO_PI)) > 1e-9:
+        return None
+    if vor and math.hypot(vor[0].x - d0.x, vor[0].y - d0.y) > 1e-9:
+        return None
+    return math.sqrt(d0.strength / u0.strength), (vor[0].strength if vor else 0.0)
+
+
+# --------------------------------------------------------------------------
 #  Presets
 # --------------------------------------------------------------------------
-def E(kind, strength=1.0, x=0.0, y=0.0, angle=0.0):
-    return Element(kind, strength, x, y, angle)
+def E(kind, strength=1.0, x=0.0, y=0.0, angle=0.0, n=2.0):
+    return Element(kind, strength, x, y, angle, n)
+
+
+def fmt_n(n):
+    """Show an exponent as a small fraction when it is one (2/3), otherwise as a decimal."""
+    f = Fraction(n).limit_denominator(24)
+    if f.denominator > 1 and abs(float(f) - n) < 1e-9:
+        return f"{f.numerator}/{f.denominator}"
+    return f"{n:g}"
 
 
 PRESETS = {
@@ -465,6 +622,24 @@ PRESETS = {
         5, "A vortex in a uniform stream: closed streamlines around the vortex "
            "with a stagnation point above (or below) it.",
         [E("uniform", 1), E("vortex", 5, 0, 0)]),
+    "Corner flow  90°  (n = 2)": (
+        5, "Power-law flow ψ = A rⁿ sin nθ with n = 2 fills a 90° corner: ψ = 2A·x·y, u = 2A·x, "
+           "v = −2A·y. Fluid arrives along one wall and leaves along the other; the corner is a "
+           "stagnation point. Orange square = corner, hatched = solid wall.",
+        [E("corner", 0.5, -3, -3, 0, 2)]),
+    "Corner flow  60°  (n = 3)": (
+        5, "n = 3 gives a 60° wedge (π/n). A narrower corner means a larger 'dead' region around the "
+           "apex: the speed only grows like r².",
+        [E("corner", 0.05, -4, -3, 0, 3)]),
+    "Flow round a 90° outside corner  (n = 2/3)": (
+        5, "n = 2/3 gives a 270° fluid region: flow turning round a convex 90° corner. The speed grows like "
+           "r^(−1/3) and is infinite at the tip: potential flow cannot follow a sharp convex corner "
+           "(real flow separates).",
+        [E("corner", 1, 0, 0, 0, 2 / 3)]),
+    "Flow round a plate edge  (n = 1/2)": (
+        5, "n = 1/2 gives a full 360° region: flow round the edge of a thin plate (the wall is the ray "
+           "along +x from the orange square). Speed ∝ r^(−1/2) at the edge.",
+        [E("corner", 1, 0, 0, 0, 0.5)]),
     "Empty canvas": (5, "Start from scratch – choose an element type and click on the plot.", []),
 }
 
@@ -476,7 +651,11 @@ HELP_TEXT = (
     "• Doublet: a source–sink pair merged to a point. The small arrow points from the source "
     "to the sink. With a uniform stream along +x and λ > 0 you get a cylinder of radius "
     "R = √(λ/U).\n"
-    "• Uniform flow: speed U at the given angle. It has no position (it fills the plane).\n\n"
+    "• Uniform flow: speed U at the given angle. It has no position (it fills the plane).\n"
+    "• Corner / power-law flow: ψ = A rⁿ sin nθ, φ = A rⁿ cos nθ with θ measured from the first wall. "
+    "It fills a wedge of angle π/n (n = 2: 90° corner, n = 1: flat wall, n = ½: flow round a plate "
+    "edge). n may be typed as a fraction such as 2/3. Hatching = solid wall. The walls are streamlines "
+    "of the corner flow alone; anything you add on top is simply superposed.\n\n"
     "WHAT YOU SEE\n"
     "• Blue lines: streamlines (ψ = const), equally spaced in ψ, so closer lines = faster flow.\n"
     "• Red dashed lines: potential lines (φ = const), always ⟂ to streamlines.\n"
@@ -487,13 +666,94 @@ HELP_TEXT = (
     "• Click empty space: place an element.   • Drag a marker: move it.\n"
     "• Select a row in the table, edit the values and press Enter (or use the spin arrows).\n"
     "• Toolbar: zoom / pan – the lines are recomputed for the new view.\n"
-    "• Move the mouse over the plot to read u, v, |V| and ψ at the cursor."
+    "• Move the mouse over the plot to read u, v, |V| and ψ at the cursor.\n\n"
+    "BODY ANALYSIS\n"
+    "• Display tab → 'Body analysis…': for a closed body (e.g. uniform + doublet, or uniform + source "
+    "+ sink) it plots Cp against x/c, with the exact curve for a cylinder, and gives circulation, lift "
+    "(Kutta–Joukowski and pressure integration) and drag (d'Alembert: zero). The body must lie "
+    "completely inside the view."
 )
 
 
 # --------------------------------------------------------------------------
 #  Application
 # --------------------------------------------------------------------------
+class BodyWindow:
+    """Separate window: surface Cp, circulation, lift and drag of the closed body in the plot."""
+
+    def __init__(self, app):
+        self.app = app
+        self.info = None
+        self.top = tk.Toplevel(app.root)
+        self.top.title("Body analysis – surface pressure, circulation, lift")
+        self.top.geometry("780x640")
+        self.fig = Figure(figsize=(7.4, 4.8), dpi=100, constrained_layout=True)
+        self.ax = self.fig.add_subplot(111)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.top)
+        bar = ttk.Frame(self.top)
+        bar.pack(side="bottom", fill="x")
+        ttk.Button(bar, text="Export Cp (CSV)", command=self.export).pack(side="right", padx=8, pady=4)
+        self.txt = tk.StringVar()
+        ttk.Label(bar, textvariable=self.txt, justify="left", font=("TkFixedFont", 9),
+                  padding=(8, 6)).pack(side="left", fill="x", expand=True)
+        self.canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+
+    def close(self):
+        self.app.body_win = None
+        self.top.destroy()
+
+    def export(self):
+        if self.info is None:
+            return
+        path = filedialog.asksaveasfilename(parent=self.top, defaultextension=".csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        i = self.info
+        np.savetxt(path, np.column_stack([i["xhat"], i["upper"].astype(int), i["cp"]]), delimiter=",",
+                   header="x_over_c,upper_surface(1=upper 0=lower),Cp", comments="")
+
+    def show(self, info, theory, msg):
+        ax = self.ax
+        ax.clear()
+        self.info = info
+        ax.grid(True, ls=":", alpha=0.4)
+        if info is None:
+            ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", fontsize=10,
+                    color="#555", wrap=True)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            self.txt.set("")
+            self.canvas.draw_idle()
+            return
+        U, c, g = info["U"], info["chord"], info["gamma"]
+        up = info["upper"]
+        for mask, col, lab in ((up, "#1f6fd0", "upper surface (left of the stream)"),
+                               (~up, "#d9382a", "lower surface")):
+            if mask.any():
+                i = np.argsort(info["xhat"][mask])
+                ax.plot(info["xhat"][mask][i], info["cp"][mask][i], ".-", color=col, ms=3, lw=1.2, label=lab)
+        if theory is not None:
+            R, G = theory
+            th = np.linspace(-math.pi, math.pi, 721)
+            ax.plot(0.5 * (1.0 + np.cos(th)), 1.0 - (-2.0 * np.sin(th) + G / (2 * math.pi * R * U)) ** 2,
+                    "k--", lw=1.4, label="exact, circular cylinder")
+        ax.axhline(0.0, color="0.5", lw=0.8)
+        ax.invert_yaxis()                                  # suction (negative Cp) up, as in aerodynamics
+        ax.set_xlabel("x / c    (along the free stream; 0 = leading edge)")
+        ax.set_ylabel("Cp = 1 − V² / U∞²")
+        ax.legend(loc="best", fontsize=8, framealpha=0.9)
+        self.txt.set(
+            f"U∞ = {U:g}   chord c = {c:.4g}   (analysing the largest of {info['n_bodies']} closed bod"
+            f"{'y' if info['n_bodies'] == 1 else 'ies'})\n"
+            f"Circulation  Γ = ∮V·dl = {g:+.4f}     Kutta–Joukowski:  L'/ρ = −U∞Γ = {-U * g:+.4f}"
+            f"    Cl = −2Γ/(U∞c) = {info['cl_kj']:+.4f}\n"
+            f"Pressure integration:  Cl = {info['cl']:+.4f}    Cd = {info['cd']:+.4f}"
+            f"    (d'Alembert: Cd = 0;  Cl, Cd are L', D' / (½ρU∞²c))")
+        self.canvas.draw_idle()
+
+
 class PotentialFlowApp:
     N_FULL = 220
     N_FAST = 110
@@ -514,6 +774,7 @@ class PotentialFlowApp:
         self._pending = False
         self._ready = False
         self._last_drag_draw = 0.0
+        self.body_win = None
 
         self._build_ui()
         self._ready = True
@@ -555,6 +816,7 @@ class PotentialFlowApp:
         self.v_x = tk.StringVar(value="0")
         self.v_y = tk.StringVar(value="0")
         self.v_angle = tk.StringVar(value="0")
+        self.v_n = tk.StringVar(value="2")
 
         ttk.Label(form, text="Type").grid(row=0, column=0, sticky="w")
         self.cb_kind = ttk.Combobox(form, textvariable=self.v_kind, values=list(KIND_NAMES.values()),
@@ -572,6 +834,9 @@ class PotentialFlowApp:
         self.lbl_angle = ttk.Label(form, text="Angle (°)")
         self.lbl_angle.grid(row=4, column=0, sticky="w")
         self.sp_angle = self._spin(form, self.v_angle, 15, 4)
+        self.lbl_n = ttk.Label(form, text="Exponent n")
+        self.lbl_n.grid(row=5, column=0, sticky="w")
+        self.sp_n = self._spin(form, self.v_n, 0.5, 5, lo=0.5, hi=10)
         form.columnconfigure(1, weight=1)
 
         br = ttk.Frame(tab_el)
@@ -593,10 +858,10 @@ class PotentialFlowApp:
 
         tf = ttk.Frame(tab_el)
         tf.pack(fill="both", expand=True)
-        cols = ("n", "type", "strength", "x", "y", "angle")
+        cols = ("n", "type", "strength", "x", "y", "angle", "expo")
         self.tree = ttk.Treeview(tf, columns=cols, show="headings", height=10, selectmode="browse")
         for c, t, w in (("n", "#", 28), ("type", "Type", 92), ("strength", "Strength", 62),
-                        ("x", "x", 50), ("y", "y", 50), ("angle", "Angle°", 52)):
+                        ("x", "x", 46), ("y", "y", 46), ("angle", "Angle°", 48), ("expo", "n", 40)):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="center" if c != "type" else "w", stretch=(c == "type"))
         sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
@@ -640,6 +905,9 @@ class PotentialFlowApp:
         tk.Scale(tab_dp, from_=1, to=30, resolution=0.5, orient="horizontal", variable=self.v_L,
                  command=lambda s: self.on_L_changed()).pack(fill="x")
         ttk.Button(tab_dp, text="Reset view", command=self.reset_view).pack(fill="x", pady=(4, 0))
+        ttk.Separator(tab_dp).pack(fill="x", pady=6)
+        ttk.Button(tab_dp, text="Body analysis…  (Cp, circulation, lift, drag)",
+                   command=self.open_body_window).pack(fill="x")
 
         # ---- plot
         self.fig = Figure(figsize=(8, 7), dpi=100, constrained_layout=True)
@@ -661,8 +929,8 @@ class PotentialFlowApp:
 
         self.update_form_state()
 
-    def _spin(self, parent, var, inc, row):
-        sp = ttk.Spinbox(parent, textvariable=var, from_=-1000, to=1000, increment=inc, width=10,
+    def _spin(self, parent, var, inc, row, lo=-1000, hi=1000):
+        sp = ttk.Spinbox(parent, textvariable=var, from_=lo, to=hi, increment=inc, width=10,
                          command=self.apply_selected_quiet)
         sp.grid(row=row, column=1, sticky="we", pady=2)
         sp.bind("<Return>", lambda e: self.apply_selected_quiet())
@@ -689,20 +957,31 @@ class PotentialFlowApp:
         ang = k in ANGLE_LABEL
         self.lbl_angle.config(text=ANGLE_LABEL.get(k, "Angle (n/a)"))
         self.sp_angle.config(state="normal" if ang else "disabled")
+        self.lbl_n.config(text="Exponent n  (wedge = π/n)" if k == "corner" else "Exponent n (n/a)")
+        self.sp_n.config(state="normal" if k == "corner" else "disabled")
 
     def on_kind_changed(self, _evt=None):
         self.update_form_state()
         if self.sel is None:
             self.v_strength.set(f"{DEFAULT_STRENGTH[self.kind_key()]:g}")
             self.v_angle.set("0")
+            self.v_n.set("2")
 
     def read_form(self):
         try:
-            return Element(self.kind_key(), float(self.v_strength.get()), float(self.v_x.get()),
-                           float(self.v_y.get()), float(self.v_angle.get()))
-        except ValueError:
-            self.status.set("Please enter plain numbers in the element fields.")
+            e = Element(self.kind_key(), float(self.v_strength.get()), float(self.v_x.get()),
+                        float(self.v_y.get()), float(self.v_angle.get()),
+                        float(Fraction(self.v_n.get().strip())))
+        except (ValueError, ZeroDivisionError):
+            self.status.set("Please enter plain numbers in the element fields (n may be a fraction, e.g. 2/3).")
             return None
+        if not all(math.isfinite(val) for val in (e.strength, e.x, e.y, e.angle, e.n)):
+            self.status.set("Values must be finite numbers.")
+            return None
+        if e.kind == "corner" and not 0.5 <= e.n <= 10:
+            self.status.set("Exponent n must lie between 0.5 (360° region) and 10 (18° corner).")
+            return None
+        return e
 
     def write_form(self, e):
         self.v_kind.set(KIND_NAMES[e.kind])
@@ -710,6 +989,7 @@ class PotentialFlowApp:
         self.v_x.set(f"{e.x:g}")
         self.v_y.set(f"{e.y:g}")
         self.v_angle.set(f"{e.angle:g}")
+        self.v_n.set(fmt_n(e.n))
         self.update_form_state()
 
     def add_element(self, at=None):
@@ -761,7 +1041,8 @@ class PotentialFlowApp:
             self.tree.insert("", "end", iid=str(i), values=(
                 i + 1, KIND_NAMES[e.kind], f"{e.strength:g}",
                 f"{e.x:.2f}" if pos else "–", f"{e.y:.2f}" if pos else "–",
-                f"{e.angle:g}" if ang else "–"))
+                f"{e.angle:g}" if ang else "–",
+                fmt_n(e.n) if e.kind == "corner" else "–"))
         if select is not None and 0 <= select < len(self.elements):
             self.sel = select
             self.tree.selection_set(str(select))
@@ -798,7 +1079,7 @@ class PotentialFlowApp:
         L, desc, els = PRESETS[name]
         self.v_preset.set(name)
         self.lbl_preset.config(text=desc)
-        self.elements = [Element(e.kind, e.strength, e.x, e.y, e.angle) for e in els]
+        self.elements = [Element(e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in els]
         self.v_L.set(L)
         self.L_ref = float(L)
         self.view = ((-L, L), (-L, L))
@@ -929,7 +1210,7 @@ class PotentialFlowApp:
         Xr, Yr = np.meshgrid(xs, xs)
         hr = xs[1] - xs[0]
         psi, phi, _, _ = evaluate(els, Xr, Yr)
-        base = singular_mask(els, Xr, Yr, 1.5 * hr)
+        base = singular_mask(els, Xr, Yr, 1.5 * hr) | wedge_mask(els, Xr, Yr, hr)
         pm = np.ma.masked_where(base | cut_mask(els, Xr, Yr, hr, "psi") | ~np.isfinite(psi), psi)
         fm = np.ma.masked_where(base | cut_mask(els, Xr, Yr, hr, "phi") | ~np.isfinite(phi), phi)
         rp = level_range(pm, self.v_npsi.get())
@@ -961,6 +1242,7 @@ class PotentialFlowApp:
         ax.set_ylabel("y")
         if not els:
             ax.set_title("Add an element to begin")
+            self._update_body_window(els, None, [], fast)
             return
 
         N = self.N_FAST if fast else self.N_FULL
@@ -974,8 +1256,9 @@ class PotentialFlowApp:
         sing = singular_mask(els, X, Y, 1.5 * h)
 
         # ---- stagnation points, dividing streamlines, closed bodies
-        stags, paths, bodies = [], [], []
-        if self.v_div.get() or self.v_shade.get():
+        stags, paths, bodies, all_bodies = [], [], [], []
+        vel = None
+        if self.v_div.get() or self.v_shade.get() or (self.body_win is not None and not fast):
             vel = make_scalar_velocity(els)
             box = (xl0, xl1, yl0, yl1)
             singulars = [(e.x, e.y) for e in els if e.has_position]
@@ -985,8 +1268,9 @@ class PotentialFlowApp:
                 ext = (xl0 - 0.05 * span, xl1 + 0.05 * span, yl0 - 0.05 * span, yl1 + 0.05 * span)
                 paths = trace_dividing_streamlines(vel, stags, ext, span, ds, singulars,
                                                    int(6 * span / ds) + 100)
+                all_bodies = find_bodies(paths)
                 if self.v_shade.get():
-                    bodies = find_bodies(paths)
+                    bodies = all_bodies
 
         body = np.zeros(X.shape, dtype=bool)
         if bodies:
@@ -994,7 +1278,7 @@ class PotentialFlowApp:
             for poly in bodies:
                 poly = poly[:: max(1, len(poly) // 400)]
                 body |= Path(poly).contains_points(pts).reshape(X.shape)
-        base = sing | body | ~np.isfinite(psi)
+        base = sing | body | wedge_mask(els, X, Y, h) | ~np.isfinite(psi)
 
         # ---- background colour map
         bg = self.v_bg.get()
@@ -1026,6 +1310,11 @@ class PotentialFlowApp:
         for poly in bodies:
             ax.fill(poly[:, 0], poly[:, 1], facecolor="0.72", edgecolor="none", zorder=2.5)
 
+        # ---- solid walls of corner / power-law flows
+        for e in els:
+            if e.kind == "corner":
+                self._draw_wedge(ax, e, span)
+
         # ---- psi and phi lines
         lp, lf = self._reference_levels(els)
         if self.v_psi.get() and len(lp):
@@ -1052,7 +1341,8 @@ class PotentialFlowApp:
         # ---- dividing streamlines + stagnation points
         if self.v_div.get():
             for p in paths:
-                ax.plot(p[:, 0], p[:, 1], color="k", lw=2.4, zorder=4, solid_capstyle="round")
+                pts = p["pts"]
+                ax.plot(pts[:, 0], pts[:, 1], color="k", lw=2.4, zorder=4, solid_capstyle="round")
             for sx, sy, _ in stags:
                 ax.plot(sx, sy, "o", mfc="white", mec="k", mew=1.6, ms=8, zorder=6)
 
@@ -1067,6 +1357,8 @@ class PotentialFlowApp:
                 a = math.radians(e.angle)
                 ax.annotate("", xy=(e.x + d * math.cos(a), e.y + d * math.sin(a)), xytext=(e.x, e.y),
                             arrowprops=dict(arrowstyle="-|>", color=col, lw=2.2), zorder=7)
+            elif e.kind == "corner":
+                ax.plot(e.x, e.y, "s", ms=11, mfc=MARKER_COLOR["corner"], mec="k", zorder=7)
             else:
                 if e.kind == "vortex":
                     col, sym = MARKER_COLOR["vortex"], ("↺" if e.strength >= 0 else "↻")
@@ -1110,6 +1402,54 @@ class PotentialFlowApp:
 
         ax.set_xlim(xl0, xl1)
         ax.set_ylim(yl0, yl1)
+        self._update_body_window(els, vel, all_bodies, fast)
+
+    @staticmethod
+    def _draw_wedge(ax, e, span):
+        """Walls (thick lines) and hatched solid region of a corner / power-law flow."""
+        W = math.pi / e.n
+        a0 = math.radians(e.angle)
+        far = 4.0 * span
+        walls = [a0]
+        if W < TWO_PI - 1e-9:
+            walls.append(a0 + W)
+            ang = np.linspace(a0 + W, a0 + TWO_PI, 60)
+            ax.fill(np.concatenate([[e.x], e.x + far * np.cos(ang)]),
+                    np.concatenate([[e.y], e.y + far * np.sin(ang)]),
+                    facecolor="0.88", edgecolor="0.55", hatch="//", linewidth=0, zorder=2.4)
+        for a in walls:
+            ax.plot([e.x, e.x + far * math.cos(a)], [e.y, e.y + far * math.sin(a)],
+                    color="0.15", lw=3.2, solid_capstyle="butt", zorder=5)
+
+    # --------------------------------------------------------- body analysis
+    def open_body_window(self):
+        if self.body_win is not None:
+            self.body_win.top.lift()
+            return
+        self.body_win = BodyWindow(self)
+        self.redraw()
+
+    def _update_body_window(self, els, vel, bodies, fast):
+        if self.body_win is None or fast:
+            return
+        info, theory, msg = None, None, ""
+        ux = sum(e.strength * math.cos(math.radians(e.angle)) for e in els if e.kind == "uniform")
+        uy = sum(e.strength * math.sin(math.radians(e.angle)) for e in els if e.kind == "uniform")
+        if not els:
+            msg = "Add elements to build a body."
+        elif math.hypot(ux, uy) < 1e-9:
+            msg = "Cp, lift and drag need a net uniform stream U∞."
+        elif not bodies or vel is None:
+            msg = ("No closed body found.\nBuild one (uniform + doublet, or uniform + source + sink)\n"
+                   "and keep all of it inside the view.")
+        else:
+            info = analyse_body(vel, max(bodies, key=poly_area), ux, uy)
+            if info is None:
+                msg = "Could not resolve the body outline – zoom out or reset the view."
+            else:
+                info["n_bodies"] = len(bodies)
+                theory = cylinder_theory(els)
+        self.body_win.show(info, theory, msg)
 
 
 def main():
