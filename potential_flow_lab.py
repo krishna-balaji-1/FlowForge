@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-
 """
 Potential Flow Lab
 ==================
@@ -55,6 +54,7 @@ from matplotlib.figure import Figure
 from matplotlib.collections import LineCollection
 from matplotlib.colors import to_rgba
 from matplotlib.lines import Line2D
+from matplotlib.patches import FancyArrowPatch
 from matplotlib.path import Path
 
 TWO_PI = 2.0 * math.pi
@@ -709,7 +709,9 @@ HELP_TEXT = (
     "MOUSE\n"
     "• Click empty space: place an element.   • Drag a marker: move it.\n"
     "• Select a row in the table, edit the values and press Enter (or use the spin arrows).\n"
-    "• Toolbar: zoom / pan – the lines are recomputed for the new view.\n"
+    "• Mouse wheel: zoom about the cursor.   • Middle-button drag: pan.\n"
+    "• Toolbar: zoom / pan / back / forward / home also work. The lines are recomputed when you let go, "
+    "and the view is always kept square so the plot box never changes shape.\n"
     "• Move the mouse over the plot to read u, v, |V| and ψ at the cursor.\n\n"
     "BODY ANALYSIS\n"
     "• Display tab → 'Body analysis…': for a closed body (e.g. uniform + doublet, or uniform + source "
@@ -1200,6 +1202,9 @@ class PotentialFlowApp:
         self._anim_job = None
         self._anim_bodies = []
         self._last_dir = None
+        self._gesture = False                # a toolbar zoom/pan drag is in progress
+        self._mpan = None                    # middle-button pan: (pixel x, pixel y, view at start)
+        self._scroll_job = None              # debounce timer for wheel zoom
         self._undo, self._redo = [], []      # (label, snapshot of the element list)
         self._drag_snap = None
 
@@ -1419,6 +1424,7 @@ class PotentialFlowApp:
         self.canvas.mpl_connect("motion_notify_event", self.on_motion)
         self.canvas.mpl_connect("button_release_event", self.on_release)
         self.canvas.mpl_connect("draw_event", self.on_draw)
+        self.canvas.mpl_connect("scroll_event", self.on_scroll)
         self.canvas.mpl_connect("draw_event", self._anim_on_draw)
 
         self.update_form_state()
@@ -1613,15 +1619,69 @@ class PotentialFlowApp:
         self.redraw()
 
     def on_draw(self, _evt):
-        """If the toolbar zoomed/panned, adopt the new limits and recompute."""
-        if self._busy or self._pending:
+        """The toolbar (zoom, pan, back, forward, home) may have changed the axes limits: adopt them and
+        recompute.  Never in the middle of a drag -- the stale view would make the plot jump back."""
+        if self._busy or self._pending or self.drag_idx is not None or self._mpan is not None:
             return
-        xl, yl = tuple(self.ax.get_xlim()), tuple(self.ax.get_ylim())
+        if self._gesture:
+            if self.toolbar_active():
+                return
+            self._gesture = False
+        self._adopt_axes_limits()
+
+    @staticmethod
+    def _square_view(xl, yl):
+        """Square view with the same centre that contains the given limits, so the plot box keeps its
+        shape (equal aspect) however the user zooms."""
+        cx, cy = 0.5 * (xl[0] + xl[1]), 0.5 * (yl[0] + yl[1])
+        half = min(max(0.5 * max(abs(xl[1] - xl[0]), abs(yl[1] - yl[0])), 1e-4), 1e4)
+        return ((cx - half, cx + half), (cy - half, cy + half))
+
+    def _adopt_axes_limits(self):
+        xl = tuple(float(v) for v in self.ax.get_xlim())
+        yl = tuple(float(v) for v in self.ax.get_ylim())
         (a0, a1), (b0, b1) = self.view
         tol = 1e-9 * max(1.0, abs(a1 - a0), abs(b1 - b0))
-        if not (np.allclose(xl, (a0, a1), rtol=0, atol=tol) and np.allclose(yl, (b0, b1), rtol=0, atol=tol)):
-            self.view = (xl, yl)
-            self.schedule_redraw()
+        if np.allclose(xl, (a0, a1), rtol=0, atol=tol) and np.allclose(yl, (b0, b1), rtol=0, atol=tol):
+            return False
+        self.view = self._square_view(xl, yl)
+        self.schedule_redraw()
+        return True
+
+    def _after_gesture(self):
+        self._gesture = False
+        self._adopt_axes_limits()
+
+    def _remember_home(self):
+        """Make sure the toolbar's Home button returns to the view we had before wheel zoom / middle pan."""
+        try:
+            if self.toolbar._nav_stack() is None:
+                self.toolbar.push_current()
+        except Exception:
+            pass
+
+    def on_scroll(self, ev):
+        """Mouse wheel: zoom about the cursor."""
+        if ev.inaxes is not self.ax or ev.xdata is None or self._gesture or self._mpan is not None:
+            return
+        f = 0.8 if ev.button == "up" else 1.25
+        (a0, a1), (b0, b1) = self.view
+        x, y = ev.xdata, ev.ydata
+        new = ((x - (x - a0) * f, x + (a1 - x) * f), (y - (y - b0) * f, y + (b1 - y) * f))
+        if not 1e-4 <= 0.5 * (new[0][1] - new[0][0]) <= 1e4:
+            return
+        self._remember_home()
+        self.view = new
+        self.ax.set_xlim(*new[0])
+        self.ax.set_ylim(*new[1])
+        self.canvas.draw_idle()            # instant (stretched) preview ...
+        if self._scroll_job is not None:   # ... and the exact recomputation once the wheel stops
+            self.root.after_cancel(self._scroll_job)
+        self._scroll_job = self.root.after(90, self._scroll_done)
+
+    def _scroll_done(self):
+        self._scroll_job = None
+        self.schedule_redraw()
 
     # ------------------------------------------------------------ mouse
     def toolbar_active(self):
@@ -1651,6 +1711,13 @@ class PotentialFlowApp:
         return best
 
     def on_press(self, ev):
+        if self.toolbar_active() and ev.inaxes is self.ax:
+            self._gesture = True
+        if (ev.button == 2 and ev.inaxes is self.ax and not self.toolbar_active() and ev.x is not None
+                and self.drag_idx is None):
+            self._mpan = (ev.x, ev.y, self.view)             # middle button: pan
+            self._remember_home()
+            return
         if ev.button == 3 and ev.inaxes is self.ax and ev.xdata is not None and not self.toolbar_active():
             self.anim_add_dye_point(ev.xdata, ev.ydata)
             return
@@ -1671,6 +1738,15 @@ class PotentialFlowApp:
             self.add_element(at=(self.snap(ev.xdata), self.snap(ev.ydata)))
 
     def on_motion(self, ev):
+        if self._mpan is not None:
+            if ev.x is not None:
+                x0p, y0p, ((a0, a1), (b0, b1)) = self._mpan
+                dx = -(ev.x - x0p) * (a1 - a0) / self.ax.bbox.width
+                dy = -(ev.y - y0p) * (b1 - b0) / self.ax.bbox.height
+                self.ax.set_xlim(a0 + dx, a1 + dx)
+                self.ax.set_ylim(b0 + dy, b1 + dy)
+                self.canvas.draw_idle()
+            return
         if self.drag_idx is not None:
             if ev.inaxes is self.ax and ev.xdata is not None and time.time() - self._last_drag_draw > 0.04:
                 e = self.elements[self.drag_idx]
@@ -1688,6 +1764,13 @@ class PotentialFlowApp:
                                 f"v = {v[0]:8.3f}   |V| = {sp:8.3f}   |   ψ = {psi[0]:8.3f}")
 
     def on_release(self, ev):
+        if self._mpan is not None and ev.button == 2:
+            self._mpan = None
+            self.view = (tuple(float(v) for v in self.ax.get_xlim()), tuple(float(v) for v in self.ax.get_ylim()))
+            self.schedule_redraw()
+            return
+        if self._gesture:
+            self.root.after(30, self._after_gesture)         # after the toolbar has finished the gesture
         if self.drag_idx is None:
             return
         i = self.drag_idx
@@ -1887,8 +1970,11 @@ class PotentialFlowApp:
                 ax.plot(e.x, e.y, "D", ms=10, mfc=col, mec="k", zorder=7)
                 d = 0.07 * span * (1 if e.strength >= 0 else -1)
                 a = math.radians(e.angle)
-                ax.annotate("", xy=(e.x + d * math.cos(a), e.y + d * math.sin(a)), xytext=(e.x, e.y),
-                            arrowprops=dict(arrowstyle="-|>", color=col, lw=2.2), zorder=7)
+                # a clipped patch (not an annotation): it must not take part in the layout when the
+                # element is far outside the zoomed view, or the plot box gets squeezed
+                ax.add_patch(FancyArrowPatch((e.x, e.y), (e.x + d * math.cos(a), e.y + d * math.sin(a)),
+                                             arrowstyle="-|>", mutation_scale=10, shrinkA=2, shrinkB=2,
+                                             color=col, lw=2.2, zorder=7, clip_on=True))
             elif e.kind == "corner":
                 ax.plot(e.x, e.y, "s", ms=11, mfc=MARKER_COLOR["corner"], mec="k", zorder=7)
             else:
@@ -1900,7 +1986,7 @@ class PotentialFlowApp:
                     sym = "+" if pos else "−"
                 ax.plot(e.x, e.y, "o", ms=16, mfc=col, mec="k", zorder=7)
                 ax.text(e.x, e.y, sym, color="white", ha="center", va="center", fontsize=11,
-                        fontweight="bold", zorder=8)
+                        fontweight="bold", zorder=8, clip_on=True)
             if i == self.sel:
                 ax.plot(e.x, e.y, "o", ms=25, mfc="none", mec="gold", mew=2.5, zorder=6)
 
@@ -2199,7 +2285,7 @@ class PotentialFlowApp:
             L = 0.5 * max(view[0][1] - view[0][0], view[1][1] - view[1][0])
         self.v_L.set(min(30.0, max(1.0, L)))
         self.L_ref = float(L)
-        self.view = view
+        self.view = self._square_view(*view)            # a hand-edited, non-square view would reshape the plot box
         for key, var in (("mode", self.v_anim), ("speed", self.v_aspeed), ("n_particles", self.v_apart),
                          ("trail", self.v_atrail), ("rake", self.v_rake), ("rake_n", self.v_rake_n)):
             if key in a:
