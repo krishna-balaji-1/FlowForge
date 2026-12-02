@@ -15,6 +15,14 @@ Classic flows to try (see the "Presets" box):
     corner / power-law flow        -> psi = A r^n sin(n theta): flow in a corner
                                       (n = 2 -> 90 deg), round an edge (n = 1/2)
 
+Bodies of arbitrary shape (Bodies tab):
+    source-panel method  -> NACA 4-digit airfoils, ellipses / circles, or a polygon you draw with the
+                            mouse.  Hess-Smith panels with the Kutta condition at the trailing edge,
+                            so airfoils lift; several bodies in one scene interact.
+    Joukowski airfoil    -> exact conformal map of a circle; the Kutta condition fixes the circulation.
+    'Lift vs angle of attack' plots Cl(alpha) for the selected body (panel result, exact Joukowski
+    result and thin-airfoil theory).
+
 Body analysis (Display tab): for any closed body -- cylinder, Rankine oval, ... --
 shows the surface pressure coefficient Cp(x/c) with the exact curve overlaid for
 the cylinder, the circulation, lift (Kutta-Joukowski AND pressure integration)
@@ -35,13 +43,14 @@ Mouse
     toolbar (below the plot) . zoom / pan (lines are recomputed for the new view)
 """
 
+import cmath
 import json
 import math
 import os
 import sys
 import time
 import tkinter as tk
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from tkinter import filedialog, messagebox, ttk
 
@@ -69,6 +78,8 @@ KIND_NAMES = {
     "vortex": "Vortex",
     "doublet": "Doublet",
     "corner": "Corner / power-law flow",
+    "panel": "Panel body (source panels)",
+    "joukowski": "Joukowski airfoil",
 }
 NAME_TO_KIND = {v: k for k, v in KIND_NAMES.items()}
 
@@ -79,16 +90,20 @@ STRENGTH_LABEL = {
     "vortex": "Circulation Γ (CCW = +)",
     "doublet": "Strength λ",
     "corner": "Constant A  (ψ = A rⁿ sin nθ)",
+    "panel": "Chord / size c",
+    "joukowski": "Map parameter c (chord ≈ 4c)",
 }
 ANGLE_LABEL = {
     "uniform": "Flow direction (° from +x)",
     "doublet": "Axis direction (° from +x)",
     "corner": "First wall direction (° from +x)",
+    "panel": "Rotation (° CCW; AoA = stream angle − this)",
+    "joukowski": "Rotation (° CCW; AoA = stream angle − this)",
 }
 DEFAULT_STRENGTH = {"uniform": 1.0, "source": 5.0, "sink": 5.0, "vortex": 5.0, "doublet": 1.0,
-                    "corner": 1.0}
+                    "corner": 1.0, "panel": 2.0, "joukowski": 1.0}
 MARKER_COLOR = {"source": "#d62728", "sink": "#1f77b4", "vortex": "#2ca02c", "doublet": "#9467bd",
-                "corner": "#ff7f0e"}
+                "corner": "#ff7f0e", "panel": "#8c564b", "joukowski": "#e377c2"}
 
 
 @dataclass
@@ -99,6 +114,19 @@ class Element:
     y: float = 0.0
     angle: float = 0.0  # degrees
     n: float = 2.0      # exponent (corner / power-law flow only); wedge angle = pi / n
+    # --- bodies that bring their own outline (kind "panel" / "joukowski") ---
+    shape: str = ""     # panel body: "naca:2412", "ellipse" or "polygon" ("" = NACA 0012)
+    pts: tuple = ()     # polygon vertices (x0, y0, x1, y1, ...) in the body frame (drawn bodies)
+    kutta: bool = True  # impose the Kutta condition at the trailing edge
+    thick: float = 0.1  # ellipse: b/a;  Joukowski: epsilon (thickness)
+    camber: float = 0.0  # Joukowski: kappa (camber)
+    npan: int = 100     # panel body: number of panels
+
+    @property
+    def key(self):
+        """Hashable snapshot of every parameter (used as a cache key)."""
+        return (self.kind, self.strength, self.x, self.y, self.angle, self.n, self.shape, self.pts,
+                self.kutta, self.thick, self.camber, self.npan)
 
     @property
     def signed(self):
@@ -122,6 +150,8 @@ def evaluate(elements, X, Y):
     doublet : psi = -lam * y'/r^2,          phi = lam * x'/r^2       (x' along axis)
     corner  : psi = A r^n sin(n th),        phi = A r^n cos(n th)    (th from the first wall;
               w = A z^n, so u - i v = n A z^(n-1); the flow fills a wedge of angle pi/n)
+    panel, joukowski : the disturbance of a body with its own outline (see 'Bodies of arbitrary shape');
+              the free stream comes from the uniform elements.  Values inside the body are meaningless.
     """
     X = np.asarray(X, dtype=float)
     Y = np.asarray(Y, dtype=float)
@@ -182,6 +212,24 @@ def evaluate(elements, X, Y):
                 vp = -k * np.sin((n - 1.0) * th)
                 u += up * c - vp * s
                 v += up * s + vp * c
+            elif e.kind == "joukowski":
+                uxn, uyn = net_uniform(elements)
+                if math.hypot(uxn, uyn) > 0:
+                    dW, wd, _, _, _, _ = _jou_core(e, (X + 1j * Y).ravel(), uxn, uyn)
+                    psi += dW.imag.reshape(X.shape)
+                    phi += dW.real.reshape(X.shape)
+                    u += wd.real.reshape(X.shape)
+                    v += (-wd.imag).reshape(X.shape)
+    if any(e.kind == "panel" for e in elements):
+        sol = solve_panels(elements)
+        if sol:
+            Xf, Yf = X.ravel(), Y.ravel()
+            for b in sol["bodies"]:
+                p_, f_, u_, v_ = _pb_eval(b["pb"], Xf, Yf, b["ref"])
+                psi += p_.reshape(X.shape)
+                phi += f_.reshape(X.shape)
+                u += u_.reshape(X.shape)
+                v += v_.reshape(X.shape)
     return psi, phi, u, v
 
 
@@ -208,6 +256,10 @@ def make_scalar_velocity(elements):
             dbl.append((e.x, e.y, e.strength, math.cos(a), math.sin(a)))
         elif e.kind == "corner":
             corner.append((e.x, e.y, e.strength, e.n, math.radians(e.angle)))
+
+    jous = [e for e in elements if e.kind == "joukowski" and math.hypot(ux, uy) > 0]
+    psol = solve_panels(elements) if any(e.kind == "panel" for e in elements) else None
+    pbs = psol["bodies"] if psol else []
 
     def vel(x, y):
         u, v = ux, uy
@@ -252,6 +304,18 @@ def make_scalar_velocity(elements):
             c, s = math.cos(a), math.sin(a)
             u += up * c - vp * s
             v += up * s + vp * c
+        if jous or pbs:
+            zq = np.array([complex(x, y)])
+            for e in jous:
+                wd = _jou_core(e, zq, ux, uy)[1][0]
+                u += wd.real
+                v -= wd.imag
+            for b in pbs:
+                _, _, du, dv = _pb_eval(b["pb"], zq.real, zq.imag, b["ref"], potentials=False)
+                u += float(du[0])
+                v += float(dv[0])
+            if not (math.isfinite(u) and math.isfinite(v)):
+                return 1e9, 1e9
         return u, v
 
     return vel
@@ -309,6 +373,23 @@ def cut_mask(elements, X, Y, hy, which):
         band = (np.abs(Y - e.y) <= hy) & (X < e.x)
         net += w * band
         scale = max(scale, abs(w))
+    if which == "phi":
+        for b in analytic_bodies(elements):
+            G = b["gamma"]
+            if abs(G) < 1e-9:
+                continue
+            if b["kind"] == "panel":                         # cut leftwards from the body's reference point
+                band = (np.abs(Y - b["ref"].imag) <= hy) & (X < b["ref"].real)
+            else:                                            # image of the negative real axis of the circle plane
+                e = elements[b["i"]]
+                p = jou_setup(e)
+                ux, uy = net_uniform(elements)
+                _, _, _, xi, zeta, _ = _jou_core(e, (X + 1j * Y).ravel(), ux, uy)
+                xi, zeta = xi.reshape(X.shape), zeta.reshape(X.shape)
+                h = hy / np.maximum(np.abs(1.0 - p["c"] ** 2 / zeta ** 2), 1e-3)
+                band = (xi.real < 0) & (np.abs(xi.imag) <= h)
+            net += G * band
+            scale = max(scale, abs(G))
     if scale == 0.0:
         return np.zeros(X.shape, dtype=bool)
     return np.abs(net) > 1e-9 * scale
@@ -606,10 +687,543 @@ def cylinder_theory(elements):
 
 
 # --------------------------------------------------------------------------
+#  Bodies of arbitrary shape: source-panel method and Joukowski airfoils
+# --------------------------------------------------------------------------
+#  Both are 'elements' that bring their own closed outline.  They add only the
+#  disturbance of the body to the other elements (the net uniform stream is read
+#  from the uniform elements), so the usual superposition picture still holds.
+#
+#  panel      Hess-Smith panel method: constant-strength source panels satisfy
+#             'no flow through the wall' at every panel mid-point; one constant vortex
+#             strength per body carries the circulation and the Kutta condition
+#             (equal and opposite tangential speeds on the two panels at the trailing
+#             edge) closes the system.  Everything else in the scene (other uniform
+#             streams, sources, vortices, other panel bodies) is part of the boundary
+#             condition, so bodies interact.
+#  joukowski  Exact: flow past a circle in the zeta plane mapped by z = zeta + c^2/zeta.
+#             The Kutta condition fixes the circulation  Gamma = -4 pi a U sin(alpha - delta).
+#             The body does not react to other elements (like the corner flow's walls).
+# --------------------------------------------------------------------------
+_GEOM_CACHE, _SOL_CACHE, _AB_CACHE = {}, {}, {}
+
+
+def _cache_put(cache, key, val):
+    if len(cache) > 24:
+        cache.clear()
+    cache[key] = val
+    return val
+
+
+def net_uniform(elements):
+    """Net free-stream velocity (ux, uy) of all uniform elements."""
+    ux = uy = 0.0
+    for e in elements:
+        if e.kind == "uniform":
+            a = math.radians(e.angle)
+            ux += e.strength * math.cos(a)
+            uy += e.strength * math.sin(a)
+    return ux, uy
+
+
+def panel_shape(e):
+    """Normalised geometry spec of a panel body: 'naca:DDDD', 'ellipse' or 'polygon'."""
+    s = (e.shape or "").strip().lower()
+    if s.startswith("naca:") and len(s) == 9 and s[5:].isdigit():
+        return s
+    if s in ("ellipse", "polygon"):
+        return s
+    return "naca:0012"
+
+
+def naca4_unit(code, n):
+    """Closed outline of a NACA 4-digit airfoil (chord 1, leading edge at the origin), counter-clockwise:
+    trailing edge -> upper surface -> leading edge -> lower surface.  n (even) vertices, cosine spaced."""
+    m, p, t = int(code[0]) / 100.0, int(code[1]) / 10.0, int(code[2:]) / 100.0
+    h = n // 2
+    x = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, h + 1)))
+    yt = 5.0 * t * (0.2969 * np.sqrt(x) - 0.1260 * x - 0.3516 * x ** 2 + 0.2843 * x ** 3 - 0.1036 * x ** 4)
+    yc, dyc = np.zeros_like(x), np.zeros_like(x)
+    if m > 0 and p > 0:
+        f = x < p
+        yc[f] = m / p ** 2 * (2 * p * x[f] - x[f] ** 2)
+        dyc[f] = 2 * m / p ** 2 * (p - x[f])
+        g = ~f
+        yc[g] = m / (1 - p) ** 2 * ((1 - 2 * p) + 2 * p * x[g] - x[g] ** 2)
+        dyc[g] = 2 * m / (1 - p) ** 2 * (p - x[g])
+    th = np.arctan(dyc)
+    up = np.column_stack([x - yt * np.sin(th), yc + yt * np.cos(th)])[::-1]      # TE .. LE
+    lo = np.column_stack([x + yt * np.sin(th), yc - yt * np.cos(th)])[1:-1]      # LE .. TE, ends excluded
+    return np.vstack([up, lo])
+
+
+def naca4_alpha0(code):
+    """Zero-lift angle (radians) of a NACA 4-digit airfoil from thin-airfoil theory."""
+    m, p = int(code[0]) / 100.0, int(code[1]) / 10.0
+    if m <= 0 or p <= 0:
+        return 0.0
+    th = np.linspace(0.0, math.pi, 4001)
+    x = 0.5 * (1.0 - np.cos(th))
+    dyc = np.where(x < p, 2 * m / p ** 2 * (p - x), 2 * m / (1 - p) ** 2 * (p - x))
+    f = dyc * (np.cos(th) - 1.0)
+    return float(-np.sum(0.5 * (f[1:] + f[:-1]) * np.diff(th)) / math.pi)
+
+
+def poly_props(P):
+    """(signed area, centroid) of a closed polygon (counter-clockwise = positive)."""
+    x, y = P[:, 0], P[:, 1]
+    x2, y2 = np.roll(x, -1), np.roll(y, -1)
+    cr = x * y2 - x2 * y
+    A = 0.5 * float(cr.sum())
+    if abs(A) < 1e-14:
+        return A, P.mean(axis=0)
+    return A, np.array([((x + x2) * cr).sum() / (6 * A), ((y + y2) * cr).sum() / (6 * A)])
+
+
+def _refine_polygon(P, n):
+    """Subdivide the edges of polygon P (K, 2) so that there are about n panels of similar length.
+    Returns the refined vertices and, for every original vertex, its index in the refined list."""
+    Q = np.roll(P, -1, axis=0)
+    L = np.hypot(*(Q - P).T)
+    hmax = L.sum() / max(n, len(P))
+    out, idx = [], []
+    for k in range(len(P)):
+        m = max(1, int(math.ceil(L[k] / hmax - 1e-9)))
+        idx.append(len(out))
+        for s in range(m):
+            out.append(P[k] + (Q[k] - P[k]) * s / m)
+    return np.array(out), idx
+
+
+def body_geometry(e):
+    """Lab-frame outline of a panel body element, or None if it is degenerate.
+
+    dict(z (complex vertices, counter-clockwise; panel j runs from z[j] to z[j+1]), te (index of the
+    trailing-edge vertex or None), kutta (bool), chord, axis (unit complex, leading edge -> trailing edge),
+    le (complex), area, centroid (complex))."""
+    key = e.key
+    g = _GEOM_CACHE.get(key)
+    if g is not None:
+        return g or None
+    shape = panel_shape(e)
+    c = float(e.strength)
+    R = cmath.exp(1j * math.radians(e.angle))
+    centre = complex(e.x, e.y)
+    n = max(int(e.npan), 20)
+    te = None
+    if shape.startswith("naca:"):
+        loc = naca4_unit(shape[5:], n - n % 2)
+        z0 = (loc[:, 0] - 0.5) + 1j * loc[:, 1]
+        te = 0
+        scale = c
+    elif shape == "ellipse":
+        th = np.linspace(0.0, TWO_PI, n, endpoint=False)
+        z0 = 0.5 * (np.cos(th) + 1j * min(max(e.thick, 0.02), 1.0) * np.sin(th))
+        scale = c
+    else:
+        raw = np.array(e.pts, float).reshape(-1, 2)
+        if len(raw) < 3:
+            return _cache_put(_GEOM_CACHE, key, False) or None
+        A, _ = poly_props(raw)
+        if abs(A) < 1e-12:
+            return _cache_put(_GEOM_CACHE, key, False) or None
+        if A < 0:
+            raw = raw[::-1]
+        Pm, idx = _refine_polygon(raw, n)
+        if e.kutta:                                           # trailing edge = sharpest convex corner
+            prev = raw - np.roll(raw, 1, axis=0)
+            nxt = np.roll(raw, -1, axis=0) - raw
+            turn = np.arctan2(prev[:, 0] * nxt[:, 1] - prev[:, 1] * nxt[:, 0],
+                              (prev * nxt).sum(axis=1))
+            interior = np.where(turn > 0, math.pi - turn, np.inf)
+            k = int(np.argmin(interior))
+            if interior[k] < math.radians(80.0):
+                te = idx[k]
+        z0 = Pm[:, 0] + 1j * Pm[:, 1]
+        scale = c
+    z = centre + scale * R * z0
+    P = np.column_stack([z.real, z.imag])
+    A, cen = poly_props(P)
+    if A <= 0:
+        return _cache_put(_GEOM_CACHE, key, False) or None
+    if shape.startswith("naca:") or shape == "ellipse":
+        axis, chord = R, c
+        le = centre - 0.5 * c * R
+    elif te is not None:
+        k_le = int(np.argmax(np.abs(z - z[te])))
+        chord = float(abs(z[te] - z[k_le]))
+        axis = (z[te] - z[k_le]) / chord
+        le = z[k_le]
+    else:
+        axis = R
+        proj = (z * np.conj(axis)).real
+        chord = float(proj.max() - proj.min())
+        le = z[int(np.argmin(proj))]
+    return _cache_put(_GEOM_CACHE, key, dict(
+        z=z, te=te, kutta=bool(e.kutta and te is not None), chord=chord, axis=axis, le=le, area=A,
+        centroid=complex(cen[0], cen[1])))
+
+
+# ---------------------------------------------------------------- panel field
+def _pb_make(z, te, sigma, gamma_b):
+    """Pre-compute the coefficients for evaluating the field of one closed panel body.
+
+    Panels are re-ordered so that the last one starts at the trailing-edge vertex (or vertex 0); the
+    complex potential is then a sum of S_j = ln((z - z_j)/(z - z_j+1)) terms, which are single valued
+    outside the body (a plain sum of vertex logarithms would not be)."""
+    N = len(z)
+    k0 = ((te + 1) % N) if te is not None else 0
+    order = (np.arange(N) + k0) % N
+    zo = z[order]
+    zz = np.concatenate([zo, zo[:1]])
+    seg = zz[1:] - zz[:-1]
+    ln = np.abs(seg)
+    tt = seg / ln
+    s = sigma[order] - 1j * gamma_b                 # source plus (-i) x vortex strength, per panel
+    a = s * np.conj(tt)
+    q = s * ln
+    Q = np.cumsum(q)
+    Qm = Q.copy()
+    Qm[-1] = 0.0
+    beta = Qm - a * zz[1:]
+    return dict(xx=zz.real.copy(), yy=zz.imag.copy(),
+                C=np.column_stack([a.real, a.imag, beta.real, beta.imag]),
+                QN=complex(Q[-1]), zN=complex(zo[-1]), gamma_b=float(gamma_b))
+
+
+def _pb_eval(pb, X, Y, zref, potentials=True):
+    """Field of a panel body at points (X, Y) (1-D arrays): returns (psi, phi, u, v)."""
+    P = len(X)
+    N = len(pb["xx"]) - 1
+    psi = np.zeros(P)
+    phi = np.zeros(P)
+    u = np.zeros(P)
+    v = np.zeros(P)
+    rows = max(64, 1_500_000 // (N + 1))
+    C = pb["C"]
+    with np.errstate(all="ignore"):
+        for i0 in range(0, P, rows):
+            sl = slice(i0, min(P, i0 + rows))
+            xs, ys = X[sl], Y[sl]
+            dr = xs[:, None] - pb["xx"][None, :]
+            di = ys[:, None] - pb["yy"][None, :]
+            lr = 0.5 * np.log(dr * dr + di * di)
+            ang = np.arctan2(di[:, :-1] * dr[:, 1:] - dr[:, :-1] * di[:, 1:],
+                             dr[:, :-1] * dr[:, 1:] + di[:, :-1] * di[:, 1:])
+            Rs = (lr[:, :-1] - lr[:, 1:]) @ C
+            Ra = ang @ C
+            wr = (Rs[:, 0] - Ra[:, 1]) / TWO_PI                 # w = u - i v = sum a_j S_j / 2 pi
+            wi = (Rs[:, 1] + Ra[:, 0]) / TWO_PI
+            u[sl], v[sl] = wr, -wi
+            if potentials:
+                z = xs + 1j * ys
+                w = wr + 1j * wi
+                beta_sum = ((Rs[:, 2] - Ra[:, 3]) + 1j * (Rs[:, 3] + Ra[:, 2])) / TWO_PI
+                W = z * w + beta_sum
+                if abs(pb["QN"]) > 0:
+                    zr = z - zref
+                    W = W + pb["QN"] * (np.log(zr) + np.log((z - pb["zN"]) / zr)) / TWO_PI
+                psi[sl], phi[sl] = W.imag, W.real
+    return psi, phi, u, v
+
+
+def solve_panels(elements):
+    """Solve all panel bodies of a scene together (Hess-Smith).  Returns None if there are none, else
+    dict(bodies=[dict(i, geo, z, sigma, gamma, Gamma, vt, zc, t, pb, ref)]) -- cached."""
+    key = tuple(e.key for e in elements)
+    sol = _SOL_CACHE.get(key)
+    if sol is not None:
+        return sol
+    ids = [i for i, e in enumerate(elements) if e.kind == "panel"]
+    geos, keep = [], []
+    for i in ids:
+        g = body_geometry(elements[i])
+        if g is not None:
+            geos.append(g)
+            keep.append(i)
+    if not geos:
+        return None
+    ext = [e for e in elements if e.kind != "panel"]
+    zs = [g["z"] for g in geos]
+    offs = np.concatenate([[0], np.cumsum([len(z) for z in zs])])
+    Z1 = np.concatenate(zs)
+    Z2 = np.concatenate([np.roll(z, -1) for z in zs])
+    M, B = len(Z1), len(geos)
+    seg = Z2 - Z1
+    ln = np.abs(seg)
+    t = seg / ln
+    zc = 0.5 * (Z1 + Z2)
+    nrm = -1j * t                                           # outward normal (outline is counter-clockwise)
+    with np.errstate(all="ignore"):
+        S = np.log((zc[:, None] - Z1[None, :]) / (zc[:, None] - Z2[None, :]))
+    w = np.conj(t)[None, :] * S / TWO_PI                    # u - i v at control point i from a unit source panel j
+    wn, wt = w * nrm[:, None], w * t[:, None]
+    An, At, Bn, Bt = wn.real.copy(), wt.real.copy(), wn.imag.copy(), wt.imag.copy()
+    di = np.arange(M)
+    An[di, di], At[di, di], Bn[di, di], Bt[di, di] = 0.5, 0.0, 0.0, 0.5    # self-induced, exterior side
+    body_of = np.repeat(np.arange(B), np.diff(offs))
+    Pm = np.zeros((M, B))
+    Pm[di, body_of] = 1.0
+    BnB, BtB = Bn @ Pm, Bt @ Pm
+    ue, ve = evaluate(ext, zc.real, zc.imag)[2:]
+    ue, ve = np.nan_to_num(ue), np.nan_to_num(ve)
+    Ven = ue * nrm.real + ve * nrm.imag
+    Vet = ue * t.real + ve * t.imag
+    A = np.zeros((M + B, M + B))
+    rhs = np.zeros(M + B)
+    A[:M, :M], A[:M, M:], rhs[:M] = An, BnB, -Ven
+    for b, g in enumerate(geos):
+        r = M + b
+        if g["kutta"]:                                      # V_t(last panel) + V_t(first panel) = 0 at the TE
+            nb = offs[b + 1] - offs[b]
+            p, q = offs[b] + (g["te"] - 1) % nb, offs[b] + g["te"]
+            A[r, :M] = At[p] + At[q]
+            A[r, M:] = BtB[p] + BtB[q]
+            rhs[r] = -(Vet[p] + Vet[q])
+        else:
+            A[r, r] = 1.0
+    try:
+        x = np.linalg.solve(A, rhs)
+    except np.linalg.LinAlgError:
+        x = np.linalg.lstsq(A, rhs, rcond=None)[0]
+    sigma, gam = x[:M], x[M:]
+    vt = Vet + At @ sigma + BtB @ gam                       # tangential speed on the outside of every panel
+    bodies = []
+    for b, (i, g) in enumerate(zip(keep, geos)):
+        sl = slice(offs[b], offs[b + 1])
+        pb = _pb_make(g["z"], g["te"], sigma[sl], gam[b])
+        bodies.append(dict(i=i, geo=g, z=g["z"], sigma=sigma[sl], gamma=float(gam[b]),
+                           Gamma=float(gam[b] * ln[sl].sum()), vt=vt[sl], zc=zc[sl], t=t[sl], pb=pb,
+                           ref=g["centroid"]))
+    return _cache_put(_SOL_CACHE, key, dict(bodies=bodies))
+
+
+# -------------------------------------------------------------- Joukowski flow
+def jou_setup(e):
+    """Geometry of a Joukowski airfoil: circle centre zeta0 = c(-eps + i kappa) through zeta = c, mapped by
+    z = zeta + c^2/zeta.  The outline is rotated so that the chord (leading -> trailing edge) is horizontal
+    with its mid-point at the origin ('chord frame')."""
+    key = ("J", float(e.strength), float(e.thick), float(e.camber))
+    g = _GEOM_CACHE.get(key)
+    if g is not None:
+        return g
+    c, eps, kap = max(float(e.strength), 1e-9), max(float(e.thick), 0.01), float(e.camber)
+    zeta0 = c * complex(-eps, kap)
+    a = abs(c - zeta0)
+    delta = cmath.phase(c - zeta0)
+    fine = zeta0 + a * np.exp(1j * (delta + np.linspace(0, TWO_PI, 4000, endpoint=False)))
+    zb = fine + c * c / fine
+    zle = zb[int(np.argmax(np.abs(zb - 2 * c)))]
+    chordv = 2 * c - zle
+    th_c, chord = cmath.phase(chordv), abs(chordv)
+    zmid = 0.5 * (zle + 2 * c)
+    s = delta + np.linspace(0, TWO_PI, 361)               # outline: s[0] = trailing edge
+    zeta = zeta0 + a * np.exp(1j * s)
+    zbo = zeta + c * c / zeta
+    zch = (zbo - zmid) * cmath.exp(-1j * th_c)            # chord frame, 361 points (last = first)
+    xs, ys = zch.real, zch.imag
+    xr = (xs + 0.5 * chord) / chord
+    i_le = int(np.argmin(xs))
+    ux, uy = xr[:i_le + 1][::-1], ys[:i_le + 1][::-1]     # upper surface, LE -> TE
+    lx, ly = xr[i_le:], ys[i_le:]                         # lower surface, LE -> TE
+    grid = np.linspace(0.0, 1.0, 201)
+    yu, yl = np.interp(grid, ux, uy), np.interp(grid, lx, ly)
+    info = dict(chord=chord, tc=float(np.max(yu - yl)) / chord, camber=float(np.max(0.5 * (yu + yl))) / chord,
+                alpha0=math.degrees(delta - th_c))
+    return _cache_put(_GEOM_CACHE, key, dict(c=c, zeta0=zeta0, a=a, delta=delta, theta_c=th_c, chord=chord,
+                                             zmid=zmid, zch=zch[:-1], s=s, info=info))
+
+
+def jou_gamma(e, p, U, chi):
+    """Circulation from the Kutta condition (0 when the Kutta condition is switched off)."""
+    if not e.kutta:
+        return 0.0
+    al = chi - math.radians(e.angle) + p["theta_c"]
+    return -4.0 * math.pi * p["a"] * U * math.sin(al - p["delta"])
+
+
+def jou_zeta(p, zb):
+    """Point in the circle plane for body-frame points zb: of the two roots take the one outside the circle."""
+    with np.errstate(all="ignore"):
+        s = np.sqrt(zb * zb - 4.0 * p["c"] ** 2 + 0j)
+        r1, r2 = 0.5 * (zb + s), 0.5 * (zb - s)
+        return np.where(np.abs(r1 - p["zeta0"]) >= np.abs(r2 - p["zeta0"]), r1, r2)
+
+
+def _jou_core(e, Z, ux, uy):
+    """Joukowski flow at complex points Z.  Returns (dW, w_dist, w_tot, xi, zeta, Gamma):
+    dW = disturbance complex potential (total minus uniform stream), w = u - i v (disturbance, total)."""
+    p = jou_setup(e)
+    U = math.hypot(ux, uy)
+    chi = math.atan2(uy, ux) if U > 0 else 0.0
+    th = math.radians(e.angle)
+    z0 = complex(e.x, e.y)
+    zb = (Z - z0) * cmath.exp(1j * (p["theta_c"] - th)) + p["zmid"]
+    zeta = jou_zeta(p, zb)
+    xi = zeta - p["zeta0"]
+    a = p["a"]
+    al = chi - th + p["theta_c"]
+    G = jou_gamma(e, p, U, chi)
+    ea, eb = cmath.exp(-1j * al), cmath.exp(1j * al)
+    with np.errstate(all="ignore"):
+        Wb = U * ea * xi + U * a * a * eb / xi - 1j * G / TWO_PI * np.log(xi)
+        dW = U * ea - U * a * a * eb / xi ** 2 - 1j * G / (TWO_PI * xi)
+        w_tot = dW / (1.0 - p["c"] ** 2 / zeta ** 2) * cmath.exp(1j * (p["theta_c"] - th))
+    w_uni = U * cmath.exp(-1j * chi)
+    return Wb - w_uni * (Z - z0), w_tot - w_uni, w_tot, xi, zeta, G
+
+
+def jou_outline(e):
+    """Lab-frame outline (complex, counter-clockwise, index 0 = trailing edge) of a Joukowski element."""
+    p = jou_setup(e)
+    return complex(e.x, e.y) + p["zch"] * cmath.exp(1j * math.radians(e.angle))
+
+
+# ------------------------------------------------------- bodies, for the app
+def analytic_bodies(elements):
+    """All panel and Joukowski bodies of a scene, each with its outline and what the analysis needs:
+    dict(i, kind, poly (N, 2), area, chord, axis (complex), le (complex), has_te, te, gamma (circulation),
+    U, alpha (deg), mid (N, 2) surface points, vm (N, 2) velocity there, ref (complex))."""
+    key = tuple(e.key for e in elements)
+    hit = _AB_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ux, uy = net_uniform(elements)
+    U = math.hypot(ux, uy)
+    chi = math.atan2(uy, ux) if U > 0 else 0.0
+    out = []
+    sol = solve_panels(elements) if any(e.kind == "panel" for e in elements) else None
+    if sol:
+        for b in sol["bodies"]:
+            g = b["geo"]
+            z = b["z"]
+            vm = b["vt"][:, None] * np.column_stack([b["t"].real, b["t"].imag])
+            out.append(dict(i=b["i"], kind="panel", poly=np.column_stack([z.real, z.imag]), area=g["area"],
+                            chord=g["chord"], axis=g["axis"], le=g["le"], has_te=g["te"] is not None,
+                            te=g["te"], gamma=b["Gamma"], U=U, mid=np.column_stack([b["zc"].real, b["zc"].imag]),
+                            vm=vm, ref=b["ref"], kutta=g["kutta"]))
+    for i, e in enumerate(elements):
+        if e.kind != "joukowski":
+            continue
+        p = jou_setup(e)
+        z = jou_outline(e)
+        P = np.column_stack([z.real, z.imag])
+        A, cen = poly_props(P)
+        # exact surface velocity at the mid-angles between outline vertices (the trailing edge itself is singular)
+        s = p["s"]
+        sm = 0.5 * (s[:-1] + s[1:])
+        zeta = p["zeta0"] + p["a"] * np.exp(1j * sm)
+        zb = zeta + p["c"] ** 2 / zeta
+        zm = complex(e.x, e.y) + (zb - p["zmid"]) * cmath.exp(-1j * p["theta_c"]) * cmath.exp(1j * math.radians(e.angle))
+        _, _, w_tot, _, _, G = _jou_core(e, zm, ux, uy)
+        V = np.conj(w_tot)
+        axis = cmath.exp(1j * math.radians(e.angle))
+        out.append(dict(i=i, kind="joukowski", poly=P, area=A, chord=p["chord"], axis=axis,
+                        le=complex(e.x, e.y) - 0.5 * p["chord"] * axis, has_te=True, te=0, gamma=G, U=U,
+                        mid=np.column_stack([zm.real, zm.imag]), vm=np.column_stack([V.real, V.imag]),
+                        ref=complex(cen[0], cen[1]), kutta=bool(e.kutta)))
+    out.sort(key=lambda b: b["i"])
+    for b in out:
+        ang = math.degrees(chi - cmath.phase(b["axis"]))
+        b["alpha"] = (ang + 180.0) % 360.0 - 180.0
+        b["cl_kj"] = -2.0 * b["gamma"] / (U * b["chord"]) if U > 1e-12 else float("nan")
+    return _cache_put(_AB_CACHE, key, out)
+
+
+def body_summary(poly, mid, vm, ux, uy, le, axis, chord):
+    """Cp, circulation, lift and drag of a closed body from the velocity on its surface.
+
+    poly (N, 2) counter-clockwise outline; mid (N, 2) points on the surface (one per outline segment) with
+    velocity vm (N, 2).  x/c is measured along the chord axis (leading -> trailing edge), 'upper' means on
+    the left of that axis; lift and drag are resolved relative to the free stream and divided by the chord."""
+    U = math.hypot(ux, uy)
+    ex = np.array([ux, uy]) / U
+    ey = np.array([-ex[1], ex[0]])
+    Q = np.roll(poly, -1, axis=0)
+    seg = Q - poly
+    dl = np.hypot(seg[:, 0], seg[:, 1])
+    t = seg / dl[:, None]
+    n_out = np.column_stack([t[:, 1], -t[:, 0]])
+    cp = 1.0 - (np.hypot(vm[:, 0], vm[:, 1]) / U) ** 2
+    gamma = float(np.sum(vm[:, 0] * seg[:, 0] + vm[:, 1] * seg[:, 1]))
+    force = -np.sum((cp * dl)[:, None] * n_out, axis=0)
+    ax_v = np.array([axis.real, axis.imag])
+    rel = mid - np.array([le.real, le.imag])
+    return dict(U=U, chord=chord, gamma=gamma, cp=cp, xhat=(rel @ ax_v) / chord,
+                upper=(rel @ np.array([-ax_v[1], ax_v[0]])) >= 0.0,
+                cd=float(force @ ex) / chord, cl=float(force @ ey) / chord,
+                cl_kj=-2.0 * gamma / (U * chord))
+
+
+def surface_stagnation(body):
+    """Points on the outline where the tangential speed changes sign (front / rear stagnation points)."""
+    P, vm, mid = body["poly"], body["vm"], body["mid"]
+    Q = np.roll(P, -1, axis=0)
+    t = Q - P
+    t /= np.hypot(t[:, 0], t[:, 1])[:, None]
+    vt = (vm * t).sum(axis=1)
+    out = []
+    N = len(vt)
+    for k in range(N):
+        k2 = (k + 1) % N
+        if body["te"] is not None and k2 == body["te"]:   # the trailing-edge corner flips the tangent: not a stagnation point
+            continue
+        if vt[k] * vt[k2] < 0:
+            f = abs(vt[k]) / (abs(vt[k]) + abs(vt[k2]))
+            out.append(tuple(mid[k] + f * (mid[k2] - mid[k])))
+    return out
+
+
+def lift_curves(elements, index, alphas_deg, npan=240):
+    """Lift coefficient against angle of attack for the body `elements[index]` (a panel or Joukowski
+    element) alone in the net uniform stream of the scene.
+
+    Returns dict(alpha, curves={label: array}, alpha_now, cl_now, note).  The body is rotated, so that
+    alpha = (stream direction) - (chord direction)."""
+    e0 = elements[index]
+    ux, uy = net_uniform(elements)
+    U = math.hypot(ux, uy)
+    if U < 1e-12:
+        return None
+    chi = math.atan2(uy, ux)
+    uni = [Element("uniform", U, angle=math.degrees(chi))]
+    al = np.asarray(alphas_deg, float)
+    curves = {}
+    if e0.kind == "joukowski":
+        p = jou_setup(e0)
+        if e0.kutta:
+            curves["Joukowski, exact (Kutta)"] = np.array(
+                [8 * math.pi * p["a"] * math.sin(math.radians(a) + p["theta_c"] - p["delta"]) / p["chord"]
+                 for a in al])
+        z = p["zch"]
+        poly = tuple(v for zz in z for v in (zz.real, zz.imag))
+        proto = Element("panel", 1.0, 0.0, 0.0, 0.0, shape="polygon", pts=poly, kutta=bool(e0.kutta),
+                        npan=npan)
+        a0 = math.radians(p["info"]["alpha0"])
+        note = "Joukowski: thin-airfoil line uses the exact zero-lift angle"
+    else:
+        proto = replace(e0, x=0.0, y=0.0, kutta=e0.kutta, npan=npan)
+        shape = panel_shape(e0)
+        a0 = naca4_alpha0(shape[5:]) if shape.startswith("naca:") else None
+        note = ""
+    cl = []
+    for a in al:
+        b = replace(proto, angle=math.degrees(chi) - a)
+        sol = solve_panels(uni + [b])
+        g = sol["bodies"][0]["Gamma"] if sol else float("nan")
+        cl.append(-2.0 * g / (U * body_geometry(b)["chord"]))
+    curves["Source panels" + (" (same outline)" if e0.kind == "joukowski" else "")] = np.array(cl)
+    if a0 is not None and (e0.kind == "joukowski" or e0.kutta):
+        curves["Thin-airfoil theory 2π(α − α₀)"] = 2 * math.pi * (np.radians(al) - a0)
+    ab = [b for b in analytic_bodies(elements) if b["i"] == index]
+    now = (ab[0]["alpha"], ab[0]["cl_kj"]) if ab else (None, None)
+    return dict(alpha=al, curves=curves, alpha_now=now[0], cl_now=now[1], note=note)
+
+
+# --------------------------------------------------------------------------
 #  Presets
 # --------------------------------------------------------------------------
-def E(kind, strength=1.0, x=0.0, y=0.0, angle=0.0, n=2.0):
-    return Element(kind, strength, x, y, angle, n)
+def E(kind, strength=1.0, x=0.0, y=0.0, angle=0.0, n=2.0, **kw):
+    return Element(kind, strength, x, y, angle, n, **kw)
 
 
 def fmt_n(n):
@@ -681,6 +1295,27 @@ PRESETS = {
         5, "n = 1/2 gives a full 360° region: flow round the edge of a thin plate (the wall is the ray "
            "along +x from the orange square). Speed ∝ r^(−1/2) at the edge.",
         [E("corner", 1, 0, 0, 0, 0.5)]),
+    "Cylinder by source panels  (check against the exact result)": (
+        3, "The panel method on a circle: open Display → Body analysis and compare the dots with the "
+           "exact Cp = 1 − 4 sin²θ (dashed). Nothing here knows the doublet solution.",
+        [E("uniform", 1), E("panel", 2.0, 0, 0, 0, shape="ellipse", thick=1.0, kutta=False, npan=100)]),
+    "NACA 2412 airfoil  (source panels + Kutta)": (
+        3, "Hess-Smith panels on a NACA 2412. The Kutta condition makes the flow leave the sharp trailing "
+           "edge smoothly and fixes Γ. Rotation −6° = 6° angle of attack. Bodies tab → Lift vs angle of attack.",
+        [E("uniform", 1), E("panel", 2.0, 0, 0, -6, shape="naca:2412", npan=100)]),
+    "Biplane: two NACA 2412 airfoils  (panels interact)": (
+        4, "Two panel bodies are solved together, so each one sees the other: the lift of both is changed "
+           "compared with an isolated airfoil (compare the Γ in the Bodies tab).",
+        [E("uniform", 1), E("panel", 2.0, 0, 0.75, -5, shape="naca:2412", npan=100),
+         E("panel", 2.0, 0, -0.75, -5, shape="naca:2412", npan=100)]),
+    "Joukowski airfoil  (Kutta condition)": (
+        4, "Exact flow past a Joukowski airfoil: a circle in the ζ plane mapped by z = ζ + c²/ζ. The Kutta "
+           "condition gives Γ = −4π a U sin(α − δ). Open Bodies → Lift vs angle of attack.",
+        [E("uniform", 1), E("joukowski", 1.0, 0, 0, -8, thick=0.1, camber=0.06)]),
+    "Joukowski airfoil  (no Kutta condition, Γ = 0)": (
+        4, "Same airfoil with Γ = 0: the rear stagnation point sits on the upper surface and the flow whips "
+           "round the sharp trailing edge at (theoretically) infinite speed. Real flow cannot do this.",
+        [E("uniform", 1), E("joukowski", 1.0, 0, 0, -8, thick=0.1, camber=0.06, kutta=False)]),
     "Empty canvas": (5, "Start from scratch – choose an element type and click on the plot.", []),
 }
 
@@ -718,6 +1353,25 @@ HELP_TEXT = (
     "+ sink) it plots Cp against x/c, with the exact curve for a cylinder, and gives circulation, lift "
     "(Kutta–Joukowski and pressure integration) and drag (d'Alembert: zero). The body must lie "
     "completely inside the view.\n\n"
+    "BODIES OF ARBITRARY SHAPE (Bodies tab)\n"
+    "• Source-panel body: the outline is cut into straight panels carrying a constant source strength; "
+    "the strengths are solved so that no fluid crosses any panel (Hess–Smith). A NACA 4-digit airfoil, an "
+    "ellipse (b/a = 1 is a circle) or a polygon you draw ('Draw polygon…': click corners, double-click or "
+    "'Finish'). One vortex strength per body and the Kutta condition at the trailing edge (the sharpest "
+    "corner of a drawn shape) give the circulation. All other elements – uniform streams, sources, "
+    "vortices and other panel bodies – are part of the boundary condition, so bodies interact. Accuracy "
+    "improves with the number of panels (about 0.1 % in surface speed at 100 panels for smooth shapes; "
+    "a few % in Cl near sharp trailing edges).\n"
+    "• Joukowski airfoil: exact. ζ-plane circle through ζ = c with centre c(−ε + iκ) (ε = thickness, κ = "
+    "camber) mapped by z = ζ + c²/ζ. Γ = −4π a U sin(α − δ) from the Kutta condition. It ignores other "
+    "elements (they are just superposed).\n"
+    "• Rotation is the orientation of the chord. The angle of attack is α = (stream direction) − rotation, "
+    "so rotation −8° with a stream along +x is α = +8° (nose up). Positive lift needs clockwise Γ.\n"
+    "• Lift vs angle of attack: Cl = −2Γ/(U c) against α for the selected body alone in the net stream "
+    "(panel method, exact Joukowski, thin-airfoil theory 2π(α − α₀)). Potential flow has no stall: the "
+    "line just keeps going.\n"
+    "• φ of a lifting body is multi-valued (it jumps by Γ across a cut running to the left of the body); "
+    "that cut is hidden, like a vortex's.\n\n"
     "ANIMATION\n"
     "• Animate tab: tracer particles (small dots with a fading tail) and/or dye. Every point moves "
     "with the local velocity, so it covers more distance per frame where the flow is faster and "
@@ -782,7 +1436,7 @@ class FlowAnimator:
         self._calibrate()
         if not reset:
             return
-        sig = (tuple((e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in self.els), box)
+        sig = (tuple(e.key for e in self.els), box)
         if sig != self._sig:
             box_changed = self._sig is None or sig[1] != self._sig[1]
             self._sig = sig
@@ -961,7 +1615,7 @@ class FlowAnimator:
 #  Scenario files (JSON)
 # --------------------------------------------------------------------------
 SCENARIO_FORMAT = "potential-flow-lab"
-SCENARIO_VERSION = 1
+SCENARIO_VERSION = 2      # 2: adds 'panel' and 'joukowski' elements (version-1 files still load)
 BG_CHOICES = ("None", "Speed |V|", "Pressure coefficient Cp")
 MAX_ELEMENTS = 500
 
@@ -996,6 +1650,36 @@ def _section(data, key):
     return sec
 
 
+def _parse_body(d, e, w):
+    """Read the extra fields of a panel / joukowski element into e."""
+    if not 1e-3 <= e.strength <= 1e3:
+        raise ScenarioError(f"{w}: strength (size c) must lie between 0.001 and 1000")
+    k = _flag(d, "kutta", w)
+    if k is not None:
+        e.kutta = k
+    if e.kind == "joukowski":
+        e.thick = _num(d.get("thick", 0.1), f"{w}: thick", 0.01, 0.6)
+        e.camber = _num(d.get("camber", 0.0), f"{w}: camber", -0.4, 0.4)
+        return
+    shape = str(d.get("shape", "naca:0012")).strip().lower()
+    if not (shape in ("ellipse", "polygon") or (shape.startswith("naca:") and len(shape) == 9
+                                                  and shape[5:].isdigit())):
+        raise ScenarioError(f"{w}: 'shape' must be 'naca:DDDD' (e.g. 'naca:2412'), 'ellipse' or 'polygon'")
+    e.shape = shape
+    if shape == "ellipse":
+        e.thick = _num(d.get("thick", 1.0), f"{w}: thick", 0.02, 1.0)
+    e.npan = int(round(_num(d.get("panels", 100), f"{w}: panels", 40, 400)))
+    if shape == "polygon":
+        pts = d.get("points")
+        if not (isinstance(pts, list) and 3 <= len(pts) <= 500
+                and all(isinstance(p, list) and len(p) == 2 for p in pts)):
+            raise ScenarioError(f"{w}: 'points' must be a list of 3 to 500 [x, y] pairs")
+        flat = tuple(_num(c, f"{w}: points", -1e4, 1e4) for p in pts for c in p)
+        if abs(poly_props(np.array(flat).reshape(-1, 2))[0]) < 1e-12:
+            raise ScenarioError(f"{w}: the polygon has no area")
+        e.pts = flat
+
+
 def parse_scenario(data):
     """Validate a decoded JSON scenario and return clean values.
 
@@ -1027,6 +1711,8 @@ def parse_scenario(data):
                     _num(d.get("angle", 0.0), f"{w}: angle"))
         if kind == "corner":
             e.n = _num(d.get("n", 2.0), f"{w}: n", 0.5, 10.0)
+        elif kind in ("panel", "joukowski"):
+            _parse_body(d, e, w)
         els.append(e)
 
     disp, out_d = _section(data, "display"), {}
@@ -1087,6 +1773,16 @@ def scenario_dict(elements, display, animation, title=""):
             d["angle"] = e.angle
         if e.kind == "corner":
             d["n"] = e.n
+        elif e.kind in ("panel", "joukowski"):
+            d["kutta"] = e.kutta
+            if e.kind == "joukowski":
+                d["thick"], d["camber"] = e.thick, e.camber
+            else:
+                d["shape"], d["panels"] = panel_shape(e), e.npan
+                if d["shape"] == "ellipse":
+                    d["thick"] = e.thick
+                if d["shape"] == "polygon":
+                    d["points"] = [[e.pts[i], e.pts[i + 1]] for i in range(0, len(e.pts), 2)]
         els.append(d)
     out = {"format": SCENARIO_FORMAT, "version": SCENARIO_VERSION}
     if title:
@@ -1149,7 +1845,7 @@ class BodyWindow:
             return
         U, c, g = info["U"], info["chord"], info["gamma"]
         up = info["upper"]
-        for mask, col, lab in ((up, "#1f6fd0", "upper surface (left of the stream)"),
+        for mask, col, lab in ((up, "#1f6fd0", info.get("upper_label", "upper surface (left of the stream)")),
                                (~up, "#d9382a", "lower surface")):
             if mask.any():
                 i = np.argsort(info["xhat"][mask])
@@ -1161,7 +1857,7 @@ class BodyWindow:
                     "k--", lw=1.4, label="exact, circular cylinder")
         ax.axhline(0.0, color="0.5", lw=0.8)
         ax.invert_yaxis()                                  # suction (negative Cp) up, as in aerodynamics
-        ax.set_xlabel("x / c    (along the free stream; 0 = leading edge)")
+        ax.set_xlabel(info.get("xlabel", "x / c    (along the free stream; 0 = leading edge)"))
         ax.set_ylabel("Cp = 1 − V² / U∞²")
         ax.legend(loc="best", fontsize=8, framealpha=0.9)
         self.txt.set(
@@ -1171,6 +1867,99 @@ class BodyWindow:
             f"    Cl = −2Γ/(U∞c) = {info['cl_kj']:+.4f}\n"
             f"Pressure integration:  Cl = {info['cl']:+.4f}    Cd = {info['cd']:+.4f}"
             f"    (d'Alembert: Cd = 0;  Cl, Cd are L', D' / (½ρU∞²c))")
+        self.canvas.draw_idle()
+
+
+PANEL_SHAPES = ("NACA 4-digit airfoil", "Ellipse / circle", "Drawn polygon")
+
+
+def analytic_mask(bodies, X, Y):
+    """True where (X, Y) is inside one of the analytic bodies (panel / Joukowski outlines)."""
+    m = np.zeros(X.shape, dtype=bool)
+    if bodies:
+        pts = np.column_stack([X.ravel(), Y.ravel()])
+        for b in bodies:
+            m |= Path(b["poly"]).contains_points(pts).reshape(X.shape)
+    return m
+
+
+def near_body(bodies, x, y, span):
+    """True if (x, y) is inside or within 2 % of the view of an analytic body's outline."""
+    for b in bodies:
+        P = b["poly"]
+        if Path(P).contains_point((x, y)) or float(np.min(np.hypot(P[:, 0] - x, P[:, 1] - y))) < 0.02 * span:
+            return True
+    return False
+
+
+class LiftWindow:
+    """Separate window: lift coefficient against angle of attack of the selected airfoil."""
+
+    def __init__(self, app):
+        self.app = app
+        self.res = None
+        self.top = tk.Toplevel(app.root)
+        self.top.title("Lift vs angle of attack")
+        self.top.geometry("780x640")
+        self.fig = Figure(figsize=(7.4, 4.8), dpi=100, constrained_layout=True)
+        self.ax = self.fig.add_subplot(111)
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self.top)
+        bar = ttk.Frame(self.top)
+        bar.pack(side="bottom", fill="x")
+        ttk.Button(bar, text="Export (CSV)", command=self.export).pack(side="right", padx=8, pady=4)
+        ttk.Button(bar, text="Recompute", command=app.refresh_lift).pack(side="right", pady=4)
+        self.txt = tk.StringVar()
+        ttk.Label(bar, textvariable=self.txt, justify="left", font=("TkFixedFont", 9),
+                  padding=(8, 6)).pack(side="left", fill="x", expand=True)
+        self.canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+        self.top.protocol("WM_DELETE_WINDOW", self.close)
+
+    def close(self):
+        self.app.lift_win = None
+        self.top.destroy()
+
+    def export(self):
+        if self.res is None:
+            return
+        path = filedialog.asksaveasfilename(parent=self.top, defaultextension=".csv", filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        names = list(self.res["curves"])
+        np.savetxt(path, np.column_stack([self.res["alpha"]] + [self.res["curves"][k] for k in names]),
+                   delimiter=",", header="alpha_deg," + ",".join(n.replace(",", ";") for n in names), comments="")
+
+    def show(self, res, msg, title=""):
+        ax = self.ax
+        ax.clear()
+        self.res = res
+        ax.grid(True, ls=":", alpha=0.4)
+        if res is None:
+            ax.text(0.5, 0.5, msg, transform=ax.transAxes, ha="center", va="center", fontsize=10, color="#555")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            self.txt.set("")
+            self.canvas.draw_idle()
+            return
+        al = res["alpha"]
+        styles = [("k", "-", None), ("#1f6fd0", "-", "o"), ("0.45", "--", None)]
+        lines = []
+        for (name, cl), (col, ls, mk) in zip(res["curves"].items(), styles):
+            ax.plot(al, cl, color=col, ls=ls, marker=mk, ms=3.5, lw=1.6, label=name)
+            ok = np.isfinite(cl)
+            if ok.sum() > 2:
+                s, c0 = np.polyfit(np.radians(al[ok]), cl[ok], 1)
+                lines.append(f"{name[:34]:<34} slope = {s / (2 * math.pi):.3f} · 2π     α₀ = {math.degrees(-c0 / s):+.2f}°")
+        if res["alpha_now"] is not None and np.isfinite(res["cl_now"]):
+            ax.plot([res["alpha_now"]], [res["cl_now"]], "o", mfc="#e6194b", mec="k", ms=9, zorder=5,
+                    label="current scene")
+        ax.axhline(0, color="0.5", lw=0.8)
+        ax.axvline(0, color="0.5", lw=0.8)
+        ax.set_xlabel("angle of attack  α = stream direction − chord direction  (°)")
+        ax.set_ylabel("Cl = −2Γ / (U∞ c)")
+        ax.set_title(title, fontsize=10)
+        ax.legend(loc="upper left", fontsize=8, framealpha=0.9)
+        self.txt.set("\n".join(lines) + "\nPotential flow has no stall: real airfoils leave the line at high α."
+                     + (f"\n{res['note']}" if res.get("note") else ""))
         self.canvas.draw_idle()
 
 
@@ -1187,6 +1976,10 @@ class PotentialFlowApp:
         self.elements = []
         self.sel = None
         self.drag_idx = None
+        self._draw = None              # corners of a polygon being drawn (None = not drawing)
+        self._last_poly = None         # last drawn polygon (body-frame coordinates)
+        self.lift_win = None
+        self._abod = []
         self.cbar = None
         self.L_ref = 5.0
         self.view = ((-5.0, 5.0), (-5.0, 5.0))
@@ -1265,6 +2058,8 @@ class PotentialFlowApp:
         tab_dp = ttk.Frame(nb, padding=6)
         nb.add(tab_el, text="Elements")
         nb.add(tab_dp, text="Display")
+        tab_bd = ttk.Frame(nb, padding=6)
+        nb.add(tab_bd, text="Bodies")
 
         # ---- element form
         form = ttk.LabelFrame(tab_el, text="Element", padding=6)
@@ -1366,6 +2161,8 @@ class PotentialFlowApp:
         ttk.Separator(tab_dp).pack(fill="x", pady=6)
         ttk.Button(tab_dp, text="Body analysis…  (Cp, circulation, lift, drag)",
                    command=self.open_body_window).pack(fill="x")
+
+        self._build_bodies_tab(tab_bd)
 
         # ---- animate tab
         tab_an = ttk.Frame(nb, padding=6)
@@ -1469,14 +2266,20 @@ class PotentialFlowApp:
 
     def read_form(self):
         try:
-            e = Element(self.kind_key(), float(self.v_strength.get()), float(self.v_x.get()),
+            kind = self.kind_key()
+            e = Element(kind, float(self.v_strength.get()), float(self.v_x.get()),
                         float(self.v_y.get()), float(self.v_angle.get()),
                         float(Fraction(self.v_n.get().strip())))
+            if self.sel is not None and self.sel < len(self.elements) and self.elements[self.sel].kind == kind:
+                e = replace(self.elements[self.sel], strength=e.strength, x=e.x, y=e.y, angle=e.angle, n=e.n)
         except (ValueError, ZeroDivisionError):
             self.status.set("Please enter plain numbers in the element fields (n may be a fraction, e.g. 2/3).")
             return None
         if not all(math.isfinite(val) for val in (e.strength, e.x, e.y, e.angle, e.n)):
             self.status.set("Values must be finite numbers.")
+            return None
+        if e.kind in ("panel", "joukowski") and not 1e-3 <= e.strength <= 1e3:
+            self.status.set("The size c of a body must lie between 0.001 and 1000.")
             return None
         if e.kind == "corner" and not 0.5 <= e.n <= 10:
             self.status.set("Exponent n must lie between 0.5 (360° region) and 10 (18° corner).")
@@ -1491,6 +2294,7 @@ class PotentialFlowApp:
         self.v_angle.set(f"{e.angle:g}")
         self.v_n.set(fmt_n(e.n))
         self.update_form_state()
+        self.write_body_form(e)
 
     def add_element(self, at=None):
         e = self.read_form()
@@ -1588,7 +2392,7 @@ class PotentialFlowApp:
         self.v_preset.set(name)
         self.lbl_preset.config(text=desc)
         self._push_undo("load preset")
-        self.elements = [Element(e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in els]
+        self.elements = [replace(e) for e in els]
         self.v_L.set(L)
         self.L_ref = float(L)
         self.view = ((-L, L), (-L, L))
@@ -1723,6 +2527,15 @@ class PotentialFlowApp:
             return
         if ev.inaxes is not self.ax or ev.button != 1 or self.toolbar_active() or ev.xdata is None:
             return
+        if self._draw is not None:                                    # drawing a polygon body
+            if getattr(ev, "dblclick", False):
+                self.finish_draw()
+            else:
+                self._draw.append((self.snap(ev.xdata), self.snap(ev.ydata)))
+                self.status.set(f"Drawing: {len(self._draw)} corner(s). Double-click or 'Finish' closes the "
+                                "shape; make the trailing edge a sharp corner if it should lift.")
+                self.schedule_redraw()
+            return
         idx = self.pick(ev)
         if idx is not None:
             self.drag_idx = idx
@@ -1753,6 +2566,7 @@ class PotentialFlowApp:
                 e.x, e.y = self.snap(ev.xdata), self.snap(ev.ydata)
                 self.v_x.set(f"{e.x:g}")
                 self.v_y.set(f"{e.y:g}")
+                self._sync_body_xy(e)
                 self.redraw(fast=True)
                 self._last_drag_draw = time.time()
             return
@@ -1803,7 +2617,8 @@ class PotentialFlowApp:
         Xr, Yr = np.meshgrid(xs, xs)
         hr = xs[1] - xs[0]
         psi, phi, _, _ = evaluate(els, Xr, Yr)
-        base = singular_mask(els, Xr, Yr, 1.5 * hr) | wedge_mask(els, Xr, Yr, hr)
+        abod = analytic_bodies(els)
+        base = singular_mask(els, Xr, Yr, 1.5 * hr) | wedge_mask(els, Xr, Yr, hr) | analytic_mask(abod, Xr, Yr)
         pm = np.ma.masked_where(base | cut_mask(els, Xr, Yr, hr, "psi") | ~np.isfinite(psi), psi)
         fm = np.ma.masked_where(base | cut_mask(els, Xr, Yr, hr, "phi") | ~np.isfinite(phi), phi)
         rp = level_range(pm, self.v_npsi.get())
@@ -1813,7 +2628,7 @@ class PotentialFlowApp:
         # cut continues on the other side at another contour level, so the lines join up
         # (this is what makes a spiral look continuous).
         jp = [e.signed for e in els if e.kind in ("source", "sink")]
-        jf = [e.strength for e in els if e.kind == "vortex"]
+        jf = [e.strength for e in els if e.kind == "vortex"] + [b["gamma"] for b in abod if abs(b["gamma"]) > 1e-9]
         up, uf = common_unit(jp), common_unit(jf)
         square = self.v_sq.get() and rp and rf
         if square:
@@ -1856,7 +2671,10 @@ class PotentialFlowApp:
         ax.set_ylabel("y")
         if not els:
             ax.set_title("Add an element to begin")
-            self._update_body_window(els, None, [], fast)
+            self._draw_preview(ax)
+            self._abod = []
+            self._update_body_info([])
+            self._update_body_window(els, None, [], [], fast)
             return
 
         N = self.N_FAST if fast else self.N_FULL
@@ -1868,6 +2686,9 @@ class PotentialFlowApp:
         psi, phi, u, v = evaluate(els, X, Y)
         speed = np.hypot(u, v)
         sing = singular_mask(els, X, Y, 1.5 * h)
+        abod = analytic_bodies(els)                      # panel / Joukowski bodies bring their own outline
+        amask = analytic_mask(abod, X, Y)
+        self._abod = abod
 
         # ---- stagnation points, dividing streamlines, closed bodies
         stags, paths, bodies, all_bodies = [], [], [], []
@@ -1877,7 +2698,9 @@ class PotentialFlowApp:
             vel = make_scalar_velocity(els)
             box = (xl0, xl1, yl0, yl1)
             singulars = [(e.x, e.y) for e in els if e.has_position]
-            stags = find_stagnation(vel, np.where(sing, np.nan, speed), X, Y, box, span, singulars)
+            stags = find_stagnation(vel, np.where(sing | amask, np.nan, speed), X, Y, box, span, singulars)
+            if abod:
+                stags = [s for s in stags if not near_body(abod, s[0], s[1], span)]
             if stags:
                 ds = span / (60.0 if fast else 110.0)
                 ext = (xl0 - 0.05 * span, xl1 + 0.05 * span, yl0 - 0.05 * span, yl1 + 0.05 * span)
@@ -1887,7 +2710,7 @@ class PotentialFlowApp:
                 if self.v_shade.get():
                     bodies = all_bodies
 
-        body = np.zeros(X.shape, dtype=bool)
+        body = amask.copy()
         if bodies:
             pts = np.column_stack([X.ravel(), Y.ravel()])
             for poly in bodies:
@@ -1924,6 +2747,12 @@ class PotentialFlowApp:
         # ---- closed bodies
         for poly in bodies:
             ax.fill(poly[:, 0], poly[:, 1], facecolor="0.72", edgecolor="none", zorder=2.5)
+        for b in abod:
+            P = b["poly"]
+            if self.v_shade.get():
+                ax.fill(P[:, 0], P[:, 1], facecolor="0.72", edgecolor="none", zorder=2.5)
+            ax.plot(np.append(P[:, 0], P[0, 0]), np.append(P[:, 1], P[0, 1]), color="k", lw=1.8, zorder=4,
+                    solid_joinstyle="round")
 
         # ---- solid walls of corner / power-law flows
         for e in els:
@@ -1960,6 +2789,9 @@ class PotentialFlowApp:
                 ax.plot(pts[:, 0], pts[:, 1], color="k", lw=2.4, zorder=4, solid_capstyle="round")
             for sx, sy, _ in stags:
                 ax.plot(sx, sy, "o", mfc="white", mec="k", mew=1.6, ms=8, zorder=6)
+            for b in abod:
+                for sx, sy in surface_stagnation(b):
+                    ax.plot(sx, sy, "o", mfc="white", mec="k", mew=1.6, ms=8, zorder=6)
 
         # ---- element markers
         for i, e in enumerate(els):
@@ -1977,6 +2809,8 @@ class PotentialFlowApp:
                                              color=col, lw=2.2, zorder=7, clip_on=True))
             elif e.kind == "corner":
                 ax.plot(e.x, e.y, "s", ms=11, mfc=MARKER_COLOR["corner"], mec="k", zorder=7)
+            elif e.kind in ("panel", "joukowski"):
+                ax.plot(e.x, e.y, "P", ms=10, mfc=MARKER_COLOR[e.kind], mec="k", zorder=7)
             else:
                 if e.kind == "vortex":
                     col, sym = MARKER_COLOR["vortex"], ("↺" if e.strength >= 0 else "↻")
@@ -2008,6 +2842,7 @@ class PotentialFlowApp:
             handles.append(Line2D([], [], color="#d9382a", lw=1.2, ls="--", label="potential lines φ"))
         if self.v_div.get() and stags:
             handles.append(Line2D([], [], color="k", lw=2.4, label="dividing streamline"))
+        if self.v_div.get() and (stags or any(surface_stagnation(b) for b in abod)):
             handles.append(Line2D([], [], marker="o", mfc="w", mec="k", ls="", label="stagnation point"))
         if handles:
             ax.legend(handles=handles, loc="upper right", fontsize=8, framealpha=0.85)
@@ -2018,11 +2853,14 @@ class PotentialFlowApp:
                 names.append(KIND_NAMES[k] + (f" ×{n}" if n > 1 else ""))
         ax.set_title(" + ".join(names), fontsize=11)
 
+        self._draw_preview(ax)
         ax.set_xlim(xl0, xl1)
         ax.set_ylim(yl0, yl1)
-        self._update_body_window(els, vel, all_bodies, fast)
+        self._update_body_info(abod)
+        self._update_body_window(els, vel, all_bodies, abod, fast)
         if not fast:
-            self._anim_bodies = [Path(p[:: max(1, len(p) // 400)]) for p in all_bodies]
+            self._anim_bodies = ([Path(p[:: max(1, len(p) // 400)]) for p in all_bodies]
+                                 + [Path(b["poly"]) for b in abod])
         self._anim_hook(els, (xl0, xl1, yl0, yl1), fast)
 
     @staticmethod
@@ -2044,7 +2882,7 @@ class PotentialFlowApp:
 
     # --------------------------------------------------------- undo / redo
     def _copy_elements(self):
-        return [Element(e.kind, e.strength, e.x, e.y, e.angle, e.n) for e in self.elements]
+        return [replace(e) for e in self.elements]
 
     def _push_undo(self, label, snap=None):
         """Remember the element list as it is BEFORE a change (or the given snapshot)."""
@@ -2301,6 +3139,327 @@ class PotentialFlowApp:
         self.status.set(f"Loaded {len(self.elements)} element(s) from {name}" if name else "Scenario loaded")
 
     # --------------------------------------------------------- body analysis
+    # --------------------------------------------------------- Bodies tab
+    def _build_bodies_tab(self, tab):
+        self.v_pshape = tk.StringVar(value=PANEL_SHAPES[0])
+        self.v_pcode = tk.StringVar(value="2412")
+        self.v_psize = tk.StringVar(value="2")
+        self.v_px, self.v_py = tk.StringVar(value="0"), tk.StringVar(value="0")
+        self.v_pang = tk.StringVar(value="-6")
+        self.v_pnpan = tk.StringVar(value="100")
+        self.v_pkutta = tk.BooleanVar(value=True)
+        self.v_jc, self.v_jeps, self.v_jkap = tk.StringVar(value="1"), tk.StringVar(value="0.1"), tk.StringVar(value="0.06")
+        self.v_jx, self.v_jy = tk.StringVar(value="0"), tk.StringVar(value="0")
+        self.v_jang = tk.StringVar(value="-8")
+        self.v_jkutta = tk.BooleanVar(value=True)
+        self.v_binfo = tk.StringVar(value="")
+
+        def entry(parent, r, c, var, apply):
+            en = ttk.Entry(parent, textvariable=var, width=8)
+            en.grid(row=r, column=c, sticky="we", padx=(0, 6), pady=1)
+            en.bind("<Return>", lambda ev: apply())
+            return en
+
+        pf = ttk.LabelFrame(tab, text="Source-panel body", padding=6)
+        pf.pack(fill="x")
+        ttk.Label(pf, text="Shape").grid(row=0, column=0, sticky="w")
+        cb = ttk.Combobox(pf, textvariable=self.v_pshape, values=PANEL_SHAPES, state="readonly", width=22)
+        cb.grid(row=0, column=1, columnspan=3, sticky="we", pady=1)
+        cb.bind("<<ComboboxSelected>>", lambda ev: self.on_pshape_changed())
+        self.lbl_pcode = ttk.Label(pf, text="NACA code (e.g. 2412)")
+        self.lbl_pcode.grid(row=1, column=0, sticky="w")
+        entry(pf, 1, 1, self.v_pcode, self.apply_panel_body)
+        ttk.Label(pf, text="Chord / size c").grid(row=1, column=2, sticky="w")
+        entry(pf, 1, 3, self.v_psize, self.apply_panel_body)
+        ttk.Label(pf, text="x").grid(row=2, column=0, sticky="w")
+        entry(pf, 2, 1, self.v_px, self.apply_panel_body)
+        ttk.Label(pf, text="y").grid(row=2, column=2, sticky="w")
+        entry(pf, 2, 3, self.v_py, self.apply_panel_body)
+        ttk.Label(pf, text="Rotation (° CCW)").grid(row=3, column=0, sticky="w")
+        entry(pf, 3, 1, self.v_pang, self.apply_panel_body)
+        ttk.Label(pf, text="Panels").grid(row=3, column=2, sticky="w")
+        entry(pf, 3, 3, self.v_pnpan, self.apply_panel_body)
+        ttk.Checkbutton(pf, text="Kutta condition (sharp trailing edge → lift)", variable=self.v_pkutta,
+                        command=self.apply_panel_body).grid(row=4, column=0, columnspan=4, sticky="w")
+        bf = ttk.Frame(pf)
+        bf.grid(row=5, column=0, columnspan=4, sticky="we", pady=(4, 0))
+        ttk.Button(bf, text="Add body", command=self.add_panel_body).pack(side="left", expand=True, fill="x")
+        ttk.Button(bf, text="Apply to selected", command=self.apply_panel_body).pack(side="left", expand=True,
+                                                                                     fill="x", padx=(3, 0))
+        df = ttk.Frame(pf)
+        df.grid(row=6, column=0, columnspan=4, sticky="we", pady=(3, 0))
+        ttk.Button(df, text="Draw polygon…", command=self.start_draw).pack(side="left", expand=True, fill="x")
+        ttk.Button(df, text="Finish", command=self.finish_draw).pack(side="left", expand=True, fill="x", padx=(3, 0))
+        ttk.Button(df, text="Cancel", command=self.cancel_draw).pack(side="left", expand=True, fill="x", padx=(3, 0))
+        for c in (1, 3):
+            pf.columnconfigure(c, weight=1)
+
+        jf = ttk.LabelFrame(tab, text="Joukowski airfoil (exact)", padding=6)
+        jf.pack(fill="x", pady=(8, 0))
+        for r, (l1, v1, l2, v2) in enumerate((("c  (chord ≈ 4c)", self.v_jc, "Thickness ε", self.v_jeps),
+                                              ("Camber κ", self.v_jkap, "Rotation (° CCW)", self.v_jang),
+                                              ("x", self.v_jx, "y", self.v_jy))):
+            ttk.Label(jf, text=l1).grid(row=r, column=0, sticky="w")
+            entry(jf, r, 1, v1, self.apply_jou_body)
+            ttk.Label(jf, text=l2).grid(row=r, column=2, sticky="w")
+            entry(jf, r, 3, v2, self.apply_jou_body)
+        ttk.Checkbutton(jf, text="Kutta condition (off: Γ = 0, no lift)", variable=self.v_jkutta,
+                        command=self.apply_jou_body).grid(row=3, column=0, columnspan=4, sticky="w")
+        jb = ttk.Frame(jf)
+        jb.grid(row=4, column=0, columnspan=4, sticky="we", pady=(4, 0))
+        ttk.Button(jb, text="Add airfoil", command=self.add_jou_body).pack(side="left", expand=True, fill="x")
+        ttk.Button(jb, text="Apply to selected", command=self.apply_jou_body).pack(side="left", expand=True,
+                                                                                   fill="x", padx=(3, 0))
+        for c in (1, 3):
+            jf.columnconfigure(c, weight=1)
+
+        ttk.Button(tab, text="Lift vs angle of attack…", command=self.open_lift_window).pack(fill="x", pady=(8, 0))
+        ttk.Label(tab, textvariable=self.v_binfo, justify="left", wraplength=340, font=("TkFixedFont", 9),
+                  foreground="#222").pack(anchor="w", pady=(6, 0))
+
+    def on_pshape_changed(self):
+        k = self.v_pshape.get()
+        if k == PANEL_SHAPES[1]:
+            self.lbl_pcode.config(text="Thickness b/a (1 = circle)")
+            if self.v_pcode.get().strip().isdigit() and len(self.v_pcode.get().strip()) == 4:
+                self.v_pcode.set("1")
+        elif k == PANEL_SHAPES[0]:
+            self.lbl_pcode.config(text="NACA code (e.g. 2412)")
+            if "." in self.v_pcode.get() or len(self.v_pcode.get().strip()) != 4:
+                self.v_pcode.set("2412")
+        else:
+            self.lbl_pcode.config(text="(drawn shape)")
+
+    def _num(self, var, name, lo=None, hi=None):
+        try:
+            val = float(var.get())
+        except ValueError:
+            raise ValueError(f"{name}: please enter a number.")
+        if not math.isfinite(val) or (lo is not None and val < lo) or (hi is not None and val > hi):
+            raise ValueError(f"{name} must be a number between {lo} and {hi}." if lo is not None else
+                             f"{name} must be a finite number.")
+        return val
+
+    def read_panel_form(self, base=None):
+        try:
+            e = replace(base) if base is not None else Element("panel")
+            e.kind = "panel"
+            e.strength = self._num(self.v_psize, "Chord / size c", 1e-3, 1e3)
+            e.x, e.y = self._num(self.v_px, "x"), self._num(self.v_py, "y")
+            e.angle = self._num(self.v_pang, "Rotation")
+            npan = int(self._num(self.v_pnpan, "Panels", 40, 400))
+            e.npan = npan - npan % 2
+            e.kutta = bool(self.v_pkutta.get())
+            sh = self.v_pshape.get()
+            if sh == PANEL_SHAPES[0]:
+                code = self.v_pcode.get().strip()
+                if not (len(code) == 4 and code.isdigit()):
+                    raise ValueError("NACA code: four digits, e.g. 2412 or 0012.")
+                if int(code[2:]) < 1:
+                    raise ValueError("NACA code: the last two digits (thickness) must be 01 or more.")
+                if int(code[0]) > 0 and int(code[1]) == 0:
+                    raise ValueError("NACA code: if there is camber, the second digit (position) must be 1–9.")
+                e.shape, e.pts = "naca:" + code, ()
+            elif sh == PANEL_SHAPES[1]:
+                e.shape, e.pts = "ellipse", ()
+                e.thick = self._num(self.v_pcode, "Thickness b/a", 0.02, 1.0)
+            else:
+                pts = base.pts if (base is not None and base.shape == "polygon" and base.pts) else self._last_poly
+                if not pts:
+                    raise ValueError("No polygon yet – press 'Draw polygon…' first.")
+                e.shape, e.pts = "polygon", pts
+            return e
+        except ValueError as err:
+            self.status.set(str(err))
+            return None
+
+    def read_jou_form(self, base=None):
+        try:
+            e = replace(base) if base is not None else Element("joukowski")
+            e.kind = "joukowski"
+            e.strength = self._num(self.v_jc, "c", 1e-3, 1e3)
+            e.thick = self._num(self.v_jeps, "Thickness ε", 0.01, 0.6)
+            e.camber = self._num(self.v_jkap, "Camber κ", -0.4, 0.4)
+            e.x, e.y = self._num(self.v_jx, "x"), self._num(self.v_jy, "y")
+            e.angle = self._num(self.v_jang, "Rotation")
+            e.kutta = bool(self.v_jkutta.get())
+            return e
+        except ValueError as err:
+            self.status.set(str(err))
+            return None
+
+    def _body_added(self, e):
+        self._push_undo("add body")
+        self.elements.append(e)
+        self.refresh_tree(select=len(self.elements) - 1)
+        self.write_form(e)
+        self.redraw()
+
+    def add_panel_body(self):
+        e = self.read_panel_form(None)
+        if e is not None:
+            self._body_added(e)
+
+    def add_jou_body(self):
+        e = self.read_jou_form(None)
+        if e is not None:
+            self._body_added(e)
+
+    def _apply_body(self, kind, reader):
+        if self.sel is None or self.elements[self.sel].kind != kind:
+            self.status.set("Select a " + KIND_NAMES[kind].lower() + " in the table to edit it – "
+                            "or use the 'Add' button to create one.")
+            return
+        old = self.elements[self.sel]
+        e = reader(old)
+        if e is None:
+            return
+        if e != old:
+            self._push_undo("edit body")
+            self.elements[self.sel] = e
+        self.refresh_tree(select=self.sel)
+        self.write_form(e)
+        self.redraw()
+
+    def apply_panel_body(self):
+        self._apply_body("panel", self.read_panel_form)
+
+    def apply_jou_body(self):
+        self._apply_body("joukowski", self.read_jou_form)
+
+    def write_body_form(self, e):
+        """Show a selected panel / Joukowski element in the Bodies tab."""
+        if e.kind == "panel":
+            sh = panel_shape(e)
+            self.v_pshape.set(PANEL_SHAPES[0] if sh.startswith("naca:") else PANEL_SHAPES[1] if sh == "ellipse"
+                              else PANEL_SHAPES[2])
+            self.v_pcode.set(sh[5:] if sh.startswith("naca:") else f"{e.thick:g}" if sh == "ellipse" else "")
+            self.on_pshape_changed()
+            self.v_psize.set(f"{e.strength:g}")
+            self.v_px.set(f"{e.x:g}")
+            self.v_py.set(f"{e.y:g}")
+            self.v_pang.set(f"{e.angle:g}")
+            self.v_pnpan.set(str(e.npan))
+            self.v_pkutta.set(e.kutta)
+        elif e.kind == "joukowski":
+            self.v_jc.set(f"{e.strength:g}")
+            self.v_jeps.set(f"{e.thick:g}")
+            self.v_jkap.set(f"{e.camber:g}")
+            self.v_jx.set(f"{e.x:g}")
+            self.v_jy.set(f"{e.y:g}")
+            self.v_jang.set(f"{e.angle:g}")
+            self.v_jkutta.set(e.kutta)
+
+    def _sync_body_xy(self, e):
+        if e.kind == "panel":
+            self.v_px.set(f"{e.x:g}")
+            self.v_py.set(f"{e.y:g}")
+        elif e.kind == "joukowski":
+            self.v_jx.set(f"{e.x:g}")
+            self.v_jy.set(f"{e.y:g}")
+
+    # ---- drawing a polygon body with the mouse
+    def start_draw(self):
+        self._draw = []
+        self.status.set("Drawing a body: click its corners on the plot, then double-click or press 'Finish'. "
+                        "A sharp corner (< 80°) becomes the trailing edge for the Kutta condition.")
+        self.redraw(fast=True)
+
+    def cancel_draw(self):
+        if self._draw is None:
+            return
+        self._draw = None
+        self.status.set("Drawing cancelled.")
+        self.redraw()
+
+    def finish_draw(self):
+        if self._draw is None:
+            self.status.set("Not drawing – press 'Draw polygon…' first.")
+            return
+        P = np.array(self._draw, float)
+        if len(P) > 1 and np.hypot(*(P[-1] - P[-2])) < 1e-9:           # a double-click repeats the last corner
+            P = P[:-1]
+        if len(P) < 3 or abs(poly_props(P)[0]) < 1e-9:
+            self.status.set("A body needs at least three corners that enclose some area – keep clicking.")
+            return
+        _, cen = poly_props(P)
+        rel = P - cen
+        flat = tuple(float(v) for v in rel.ravel())
+        try:
+            npan = int(float(self.v_pnpan.get()))
+        except ValueError:
+            npan = 100
+        e = Element("panel", 1.0, float(cen[0]), float(cen[1]), 0.0, shape="polygon", pts=flat,
+                    kutta=bool(self.v_pkutta.get()), npan=max(40, min(400, npan)))
+        self._draw = None
+        self._last_poly = flat
+        self._body_added(e)
+        g = body_geometry(e)
+        self.status.set("Added the drawn body." + ("" if g is None or g["te"] is not None or not e.kutta else
+                        " No sharp corner found, so there is no Kutta condition (Γ = 0)."))
+
+    def _draw_preview(self, ax):
+        if not self._draw:
+            return
+        P = np.array(self._draw)
+        ax.plot(P[:, 0], P[:, 1], "-o", color="#c2185b", ms=5, lw=1.6, zorder=9)
+        if len(P) >= 3:
+            ax.plot([P[-1, 0], P[0, 0]], [P[-1, 1], P[0, 1]], "--", color="#c2185b", lw=1.2, zorder=9)
+
+    # ---- readout under the Bodies tab
+    def _update_body_info(self, abod):
+        if not abod:
+            self.v_binfo.set("No panel / Joukowski body in the scene.")
+            return
+        b = next((q for q in abod if q["i"] == self.sel), abod[0])
+        e = self.elements[b["i"]]
+        lines = [f"Body #{b['i'] + 1}: {KIND_NAMES[e.kind]}"]
+        if b["U"] < 1e-12:
+            lines.append("Add a uniform flow to get α, Γ and Cl.")
+        else:
+            lines.append(f"α = {b['alpha']:+.2f}°   chord = {b['chord']:.3f}")
+            lines.append(f"Γ = {b['gamma']:+.4f}   Cl = −2Γ/(U c) = {b['cl_kj']:+.4f}")
+        if e.kind == "joukowski":
+            inf = jou_setup(e)["info"]
+            lines.append(f"t/c = {100 * inf['tc']:.1f} %   camber = {100 * inf['camber']:.1f} %   "
+                         f"α₀ = {inf['alpha0']:+.2f}°")
+        if not b["kutta"]:
+            lines.append("No Kutta condition (switched off or no sharp trailing edge): Γ = 0.")
+        self.v_binfo.set("\n".join(lines))
+
+    # ---- lift vs angle of attack
+    def _lift_target(self):
+        if self.sel is not None and self.elements[self.sel].kind in ("panel", "joukowski"):
+            return self.sel
+        for i, e in enumerate(self.elements):
+            if e.kind in ("panel", "joukowski"):
+                return i
+        return None
+
+    def open_lift_window(self):
+        if self.lift_win is None:
+            self.lift_win = LiftWindow(self)
+        else:
+            self.lift_win.top.lift()
+        self.refresh_lift()
+
+    def refresh_lift(self):
+        if self.lift_win is None:
+            return
+        i = self._lift_target()
+        if i is None:
+            self.lift_win.show(None, "Add a panel body or a Joukowski airfoil first (Bodies tab).")
+            return
+        if net_uniform(self.elements)[0] == 0 and net_uniform(self.elements)[1] == 0:
+            self.lift_win.show(None, "Lift needs a net uniform stream.")
+            return
+        self.status.set("Computing the lift curve…")
+        self.root.update_idletasks()
+        res = lift_curves(self.elements, i, np.arange(-8.0, 16.5, 1.0))
+        e = self.elements[i]
+        self.lift_win.show(res, "", f"Body #{i + 1}: {KIND_NAMES[e.kind]} alone in the net stream")
+        self.status.set("Lift curve updated.")
+
     def open_body_window(self):
         if self.body_win is not None:
             self.body_win.top.lift()
@@ -2308,7 +3467,7 @@ class PotentialFlowApp:
         self.body_win = BodyWindow(self)
         self.redraw()
 
-    def _update_body_window(self, els, vel, bodies, fast):
+    def _update_body_window(self, els, vel, bodies, abod, fast):
         if self.body_win is None or fast:
             return
         info, theory, msg = None, None, ""
@@ -2318,6 +3477,16 @@ class PotentialFlowApp:
             msg = "Add elements to build a body."
         elif math.hypot(ux, uy) < 1e-9:
             msg = "Cp, lift and drag need a net uniform stream U∞."
+        elif abod and (not bodies or max(b["area"] for b in abod) >= poly_area(max(bodies, key=poly_area))):
+            b = max(abod, key=lambda q: q["area"])
+            info = body_summary(b["poly"], b["mid"], b["vm"], ux, uy, b["le"], b["axis"], b["chord"])
+            info["n_bodies"] = len(abod) + len(bodies)
+            info["xlabel"] = "x / c    (along the chord line; 0 = leading edge)"
+            info["upper_label"] = "upper surface (left of the chord line)"
+            e = els[b["i"]]
+            if (e.kind == "panel" and panel_shape(e) == "ellipse" and e.thick >= 0.999 and len(abod) == 1
+                    and all(q.kind in ("uniform", "panel") for q in els) and abs(b["gamma"]) < 1e-9):
+                theory = (0.5 * e.strength, 0.0)
         elif not bodies or vel is None:
             msg = ("No closed body found.\nBuild one (uniform + doublet, or uniform + source + sink)\n"
                    "and keep all of it inside the view.")
