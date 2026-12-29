@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flowforge"
+dynamic = ["version"]
+description = "Interactive 2-D potential flow: superposition, panel-method airfoils, walls and corners, probes, compressibility"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Krishna Balaji" }]
+dependencies = [
+    "numpy",
+    "matplotlib>=3.6",
+]
+keywords = ["potential flow", "fluid mechanics", "panel method", "airfoil", "aerodynamics", "education"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Intended Audience :: Education",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.urls]
+Homepage = "https://github.com/krishna-balaji-1/FlowForge"
+Issues = "https://github.com/krishna-balaji-1/FlowForge/issues"
+
+[project.optional-dependencies]
+test = ["pytest"]
+dev = ["pytest", "ruff", "pillow"]
+
+[project.scripts]
+flowforge = "flowforge.gui.app:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "flowforge.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["flowforge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gui: needs a display (skipped when none is available)"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B904"]
