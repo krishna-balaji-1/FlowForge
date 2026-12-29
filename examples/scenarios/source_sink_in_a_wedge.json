@@ -1,0 +1,32 @@
+{
+  "format": "flowforge",
+  "version": 3,
+  "title": "Source and sink in a 60° wedge  (5 images each)",
+  "elements": [
+    {
+      "kind": "wall",
+      "strength": 3,
+      "x": -3,
+      "y": -2.5,
+      "angle": 0
+    },
+    {
+      "kind": "source",
+      "strength": 4,
+      "x": 1.23,
+      "y": -0.96
+    },
+    {
+      "kind": "sink",
+      "strength": 4,
+      "x": -0.88,
+      "y": -0.38
+    }
+  ],
+  "display": {
+    "view_half_width": 4.5
+  },
+  "animation": {},
+  "probes": [],
+  "fluid": {}
+}

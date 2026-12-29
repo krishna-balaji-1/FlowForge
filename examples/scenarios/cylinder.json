@@ -1,0 +1,26 @@
+{
+  "format": "flowforge",
+  "version": 3,
+  "title": "Flow around a cylinder  (uniform + doublet)",
+  "elements": [
+    {
+      "kind": "uniform",
+      "strength": 1,
+      "angle": 0.0
+    },
+    {
+      "kind": "doublet",
+      "strength": 1,
+      "x": 0,
+      "y": 0,
+      "angle": 0
+    }
+  ],
+  "display": {
+    "view_half_width": 3.0,
+    "background": "Pressure coefficient Cp"
+  },
+  "animation": {},
+  "probes": [],
+  "fluid": {}
+}

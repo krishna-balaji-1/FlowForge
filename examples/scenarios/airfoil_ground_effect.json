@@ -1,0 +1,36 @@
+{
+  "format": "flowforge",
+  "version": 3,
+  "title": "Airfoil in ground effect  (panels + wall)",
+  "elements": [
+    {
+      "kind": "uniform",
+      "strength": 1,
+      "angle": 0.0
+    },
+    {
+      "kind": "wall",
+      "strength": 1,
+      "x": 0,
+      "y": 0,
+      "angle": 0
+    },
+    {
+      "kind": "panel",
+      "strength": 2.0,
+      "x": 0,
+      "y": 1.1,
+      "angle": -6,
+      "kutta": true,
+      "shape": "naca:2412",
+      "panels": 120
+    }
+  ],
+  "display": {
+    "view_half_width": 3.5,
+    "background": "Pressure coefficient Cp"
+  },
+  "animation": {},
+  "probes": [],
+  "fluid": {}
+}

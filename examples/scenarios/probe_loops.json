@@ -1,0 +1,70 @@
+{
+  "format": "flowforge",
+  "version": 3,
+  "title": "Probe loops: source, sink and vortex",
+  "elements": [
+    {
+      "kind": "source",
+      "strength": 6,
+      "x": -2,
+      "y": 1.5
+    },
+    {
+      "kind": "sink",
+      "strength": 4,
+      "x": 2,
+      "y": 1.5
+    },
+    {
+      "kind": "vortex",
+      "strength": 5,
+      "x": 0,
+      "y": -2
+    }
+  ],
+  "display": {
+    "view_half_width": 5.0
+  },
+  "animation": {},
+  "probes": [
+    {
+      "kind": "circle",
+      "x": -2,
+      "y": 1.5,
+      "r": 1.0
+    },
+    {
+      "kind": "circle",
+      "x": 0,
+      "y": -2,
+      "r": 1.2
+    },
+    {
+      "kind": "point",
+      "x": 0,
+      "y": 0.5
+    },
+    {
+      "kind": "polygon",
+      "points": [
+        [
+          -4,
+          -4
+        ],
+        [
+          4,
+          -4
+        ],
+        [
+          4,
+          4
+        ],
+        [
+          -4,
+          4
+        ]
+      ]
+    }
+  ],
+  "fluid": {}
+}

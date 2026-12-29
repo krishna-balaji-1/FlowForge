@@ -1,0 +1,29 @@
+{
+  "format": "flowforge",
+  "version": 3,
+  "title": "NACA 23012 airfoil  (5-digit series, source panels + Kutta)",
+  "elements": [
+    {
+      "kind": "uniform",
+      "strength": 1,
+      "angle": 0.0
+    },
+    {
+      "kind": "panel",
+      "strength": 2.0,
+      "x": 0,
+      "y": 0,
+      "angle": -6,
+      "kutta": true,
+      "shape": "naca:23012",
+      "panels": 100
+    }
+  ],
+  "display": {
+    "view_half_width": 3.0,
+    "background": "Pressure coefficient Cp"
+  },
+  "animation": {},
+  "probes": [],
+  "fluid": {}
+}

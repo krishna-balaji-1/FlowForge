@@ -1,0 +1,31 @@
+{
+  "format": "flowforge",
+  "version": 3,
+  "title": "Cylinder with circulation  (+ vortex)",
+  "elements": [
+    {
+      "kind": "uniform",
+      "strength": 1,
+      "angle": 0.0
+    },
+    {
+      "kind": "doublet",
+      "strength": 1,
+      "x": 0,
+      "y": 0,
+      "angle": 0
+    },
+    {
+      "kind": "vortex",
+      "strength": -4,
+      "x": 0,
+      "y": 0
+    }
+  ],
+  "display": {
+    "view_half_width": 3.0
+  },
+  "animation": {},
+  "probes": [],
+  "fluid": {}
+}
